@@ -250,8 +250,7 @@ where
 
 async fn wait_for_history_targets(store: &StoreHandle, after: &[u8], count: usize) {
     let after = i2pr_irc_wire::IrcTimestamp::parse(after).expect("parses");
-    let before =
-        i2pr_irc_wire::IrcTimestamp::parse(b"9999-12-31T23:59:59.999Z").expect("parses");
+    let before = i2pr_irc_wire::IrcTimestamp::parse(b"9999-12-31T23:59:59.999Z").expect("parses");
     tokio::time::timeout(CEILING, async {
         loop {
             let targets = store
