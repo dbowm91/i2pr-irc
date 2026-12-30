@@ -267,6 +267,38 @@ async fn wait_for_history_targets(store: &StoreHandle, after: &[u8], count: usiz
     .expect("upstream messages become durable");
 }
 
+async fn wait_for_history(store: &StoreHandle, network: NetworkId, channel: &str, count: usize) {
+    let after = i2pr_irc_wire::IrcTimestamp::parse(b"2025-12-31T23:59:59.999Z").expect("parses");
+    let before = i2pr_irc_wire::IrcTimestamp::parse(b"9999-12-31T23:59:59.999Z").expect("parses");
+    tokio::time::timeout(CEILING, async {
+        loop {
+            let targets = store
+                .recent_targets(network, after, before, 64)
+                .await
+                .expect("targets read");
+            if let Some(target) = targets.iter().find(|target| target.target == channel) {
+                let events = store
+                    .query_history(&i2pr_irc_store::HistoryQuery {
+                        buffer: target.buffer,
+                        bound: i2pr_irc_store::HistoryQueryBound {
+                            after: None,
+                            before: None,
+                            limit: count,
+                        },
+                    })
+                    .await
+                    .expect("history read");
+                if events.len() == count {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("all expected upstream messages become durable");
+}
+
 struct Client {
     end: ScriptedStream,
     _script: i2pr_irc_testkit::FaultController,
@@ -471,15 +503,19 @@ async fn a_search_finds_retained_messages_and_answers_in_one_batch() {
         .await
         .expect("upstream writes");
 
+    wait_for_history(&runtime.store.1, NetworkId(1), "#room", 2).await;
+
     let mut client = register(&runtime, NetworkId(1), SessionId(1), "soju.im/search batch").await;
-    // Drain the live fan-out first. The upstream messages above are still reaching this
-    // socket, and asserting against a buffer that still contains them would test what
-    // the client was fanned rather than what it was told.
+    // Separate live fan-out from the search response.
     client.settle().await;
     let mark = client.mark();
     client.send("SEARCH in=#room text=quick\r\n").await;
     client.await_new(mark, "BATCH -").await;
-    let reply = client.since(mark);
+    let wire_reply = client.since(mark);
+    assert!(wire_reply.contains(SEARCH_BATCH_TYPE));
+    assert_eq!(wire_reply.matches("BATCH +").count(), 1);
+    assert_eq!(wire_reply.matches("BATCH -").count(), 1);
+    let reply = result_lines(&wire_reply).join("\n");
     assert_eq!(
         result_lines(&reply).len(),
         1,
@@ -497,11 +533,6 @@ async fn a_search_finds_retained_messages_and_answers_in_one_batch() {
         !reply.contains("JOIN"),
         "a JOIN is not searchable: {reply:?}"
     );
-    assert!(
-        reply.contains(SEARCH_BATCH_TYPE),
-        "the batch names its own type, so a client can tell a search reply from any other: \
-         {reply:?}"
-    );
     runtime.stop().await;
 }
 
@@ -518,6 +549,8 @@ async fn a_search_with_no_matches_is_a_complete_empty_batch() {
             "2026-01-01T00:00:00.000Z",
         )
         .await;
+
+    wait_for_history(&runtime.store.1, NetworkId(1), "#room", 1).await;
 
     let mut client = register(&runtime, NetworkId(1), SessionId(1), "soju.im/search").await;
     client.send("SEARCH in=#room text=absent\r\n").await;
@@ -546,6 +579,8 @@ async fn a_client_that_did_not_negotiate_search_is_refused_rather_than_answered(
             "2026-01-01T00:00:00.000Z",
         )
         .await;
+
+    wait_for_history(&runtime.store.1, NetworkId(1), "#room", 1).await;
 
     let mut client = register(&runtime, NetworkId(1), SessionId(1), "").await;
     let mark = client.mark();
@@ -615,18 +650,21 @@ async fn a_search_never_crosses_a_network_or_reaches_another_client() {
             "2026-01-01T00:00:00.000Z",
         )
         .await;
-    // Let the first Network's ingestion drain before the second Network speaks, so the
-    // assertion below is about scoping rather than about timing.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    wait_for_history(&runtime.store.1, NetworkId(1), "#room", 1).await;
+    wait_for_history(&runtime.store.1, NetworkId(2), "#room", 1).await;
 
     let mut first = register(&runtime, NetworkId(1), SessionId(1), "soju.im/search").await;
     let mut second = register(&runtime, NetworkId(2), SessionId(2), "soju.im/search").await;
 
+    first.settle().await;
+    second.settle().await;
     let mark_first = first.mark();
     first.send("SEARCH text=only\r\n").await;
     first.await_new(mark_first, "BATCH -").await;
     assert!(
-        first.since(mark_first).contains("network one only"),
+        result_lines(&first.since(mark_first))
+            .iter()
+            .any(|line| line.contains("network one only")),
         "the owning Network finds its own message: {:?}",
         first.since(mark_first)
     );
@@ -643,8 +681,10 @@ async fn a_search_never_crosses_a_network_or_reaches_another_client() {
 
     // The reply is addressed to the session that asked, not fanned out.
     let idle_mark = second.mark();
+    let own_mark = first.mark();
     first.send("SEARCH text=one\r\n").await;
-    first.await_new(0, "network one only").await;
+    first.await_new(own_mark, "BATCH -").await;
+    assert_eq!(result_lines(&first.since(own_mark)).len(), 1);
     second.settle().await;
     assert!(
         !second.since(idle_mark).contains("network one only"),
@@ -731,7 +771,7 @@ async fn a_search_scoped_by_sender_and_time_answers_exactly_what_was_asked() {
             "2026-01-01T00:00:10.000Z",
         )
         .await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    wait_for_history(&runtime.store.1, NetworkId(1), "#room", 3).await;
 
     let mut client = register(&runtime, NetworkId(1), SessionId(1), "soju.im/search").await;
     // Drain the live fan-out first. The upstream messages above are still reaching this
@@ -744,7 +784,7 @@ async fn a_search_scoped_by_sender_and_time_answers_exactly_what_was_asked() {
         .send("SEARCH in=#room from=alice text=needle\r\n")
         .await;
     client.await_new(by_sender, "BATCH -").await;
-    let reply = client.since(by_sender);
+    let reply = result_lines(&client.since(by_sender)).join("\n");
     assert_eq!(result_lines(&reply).len(), 2, "{reply:?}");
     assert!(
         reply.contains("needle first") && reply.contains("needle third"),
@@ -758,7 +798,7 @@ async fn a_search_scoped_by_sender_and_time_answers_exactly_what_was_asked() {
         .send("SEARCH in=#room after=2026-01-01T00:00:00.000Z before=2026-01-01T00:00:10.000Z text=needle\r\n")
         .await;
     client.await_new(by_time, "BATCH -").await;
-    let reply = client.since(by_time);
+    let reply = result_lines(&client.since(by_time)).join("\n");
     assert!(
         reply.contains("needle first") && reply.contains("needle second"),
         "the window includes its lower endpoint: {reply:?}"
@@ -785,7 +825,7 @@ async fn a_search_result_is_bounded_by_its_limit() {
             )
             .await;
     }
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    wait_for_history(&runtime.store.1, NetworkId(1), "#room", 40).await;
 
     let mut client = register(&runtime, NetworkId(1), SessionId(1), "soju.im/search").await;
     let mark = client.mark();
@@ -827,7 +867,7 @@ async fn a_search_never_becomes_an_expression_evaluator() {
             "2026-01-01T00:00:00.000Z",
         )
         .await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    wait_for_history(&runtime.store.1, NetworkId(1), "#room", 1).await;
 
     let mut client = register(
         &runtime,
@@ -853,7 +893,7 @@ async fn a_search_never_becomes_an_expression_evaluator() {
         client.await_new(mark, "BATCH -").await;
         let reply = client.since(mark);
         assert!(
-            reply.contains("FAIL SEARCH") && !reply.contains("harmless words"),
+            reply.contains("FAIL SEARCH") && result_lines(&reply).is_empty(),
             "{hostile:?} is refused rather than evaluated: {reply:?}"
         );
     }
@@ -862,7 +902,9 @@ async fn a_search_never_becomes_an_expression_evaluator() {
     client.send("SEARCH in=#room text=harmless\r\n").await;
     client.await_new(mark, "BATCH -").await;
     assert!(
-        client.since(mark).contains("harmless words"),
+        result_lines(&client.since(mark))
+            .iter()
+            .any(|line| line.contains("harmless words")),
         "history is still there after every hostile term: {:?}",
         client.since(mark)
     );
@@ -965,7 +1007,7 @@ async fn a_restarted_runtime_answers_the_same_search_identically() {
             "2026-01-01T00:00:01.000Z",
         )
         .await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    wait_for_history(&runtime.store.1, NetworkId(1), "#room", 2).await;
 
     let mut before = register(&runtime, NetworkId(1), SessionId(1), "soju.im/search").await;
     let mark = before.mark();
@@ -1032,7 +1074,7 @@ async fn around_brackets_a_selector_at_every_edge_of_the_retained_window() {
             )
             .await;
     }
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    wait_for_history(&runtime.store.1, NetworkId(1), "#room", 9).await;
 
     let mut client = register(
         &runtime,
@@ -1105,7 +1147,7 @@ async fn msgid_and_timestamp_references_resolve_through_the_index() {
             )
             .await;
     }
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    wait_for_history(&runtime.store.1, NetworkId(1), "#room", 5).await;
 
     let mut client = register(
         &runtime,
@@ -1147,7 +1189,7 @@ async fn msgid_and_timestamp_references_resolve_through_the_index() {
             .say_with_msgid(peer, "#room", body, "shared-id", "2026-01-01T00:00:06.000Z")
             .await;
     }
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    wait_for_history(&runtime.store.1, NetworkId(1), "#room", 7).await;
     let ambiguous = client.mark();
     client
         .send("CHATHISTORY AFTER #room msgid=shared-id 2\r\n")
@@ -1178,7 +1220,7 @@ async fn heavy_history_search_does_not_starve_upstream_liveness() {
             )
             .await;
     }
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    wait_for_history(&runtime.store.1, NetworkId(1), "#room", 60).await;
 
     let mut client = register(&runtime, NetworkId(1), SessionId(1), "soju.im/search").await;
     // Two broad searches back to back, with a PING arriving in between. Storage work is
