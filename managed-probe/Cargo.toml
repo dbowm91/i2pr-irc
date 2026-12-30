@@ -1,0 +1,16 @@
+[package]
+name = "i2pr-irc-managed-probe"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[workspace]
+
+[dependencies]
+i2pr-app-sdk = { git = "https://github.com/dbowm91/i2pr", rev = "c3f8c485940db45907d8f4e392443e71bd9e5c2a", features = ["tokio-adapter"] }
+i2pr-app-proto = { git = "https://github.com/dbowm91/i2pr", rev = "c3f8c485940db45907d8f4e392443e71bd9e5c2a" }
+futures-executor = "0.3"
+tokio = { version = "1.48", default-features = false, features = ["io-util"] }
+serde_json = "1"
