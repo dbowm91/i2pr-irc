@@ -248,6 +248,26 @@ where
     }
 }
 
+async fn wait_for_history_targets(store: &StoreHandle, after: &[u8], count: usize) {
+    let after = i2pr_irc_wire::IrcTimestamp::parse(after).expect("parses");
+    let before =
+        i2pr_irc_wire::IrcTimestamp::parse(b"9999-12-31T23:59:59.999Z").expect("parses");
+    tokio::time::timeout(CEILING, async {
+        loop {
+            let targets = store
+                .recent_targets(NetworkId(1), after, before, count)
+                .await
+                .expect("targets read");
+            if targets.len() == count {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("upstream messages become durable");
+}
+
 struct Client {
     end: ScriptedStream,
     _script: i2pr_irc_testkit::FaultController,
@@ -657,7 +677,7 @@ async fn a_search_spans_several_buffers_of_one_network() {
             "2026-01-01T00:00:01.000Z",
         )
         .await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    wait_for_history_targets(&runtime.store.1, b"2025-12-31T23:59:59.999Z", 2).await;
 
     let mut client = register(&runtime, NetworkId(1), SessionId(1), "soju.im/search").await;
     let both = client.mark();
@@ -872,7 +892,7 @@ async fn retention_removes_what_a_search_can_find() {
             "2026-01-01T00:00:01.000Z",
         )
         .await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    wait_for_history_targets(&runtime.store.1, b"2026-01-01T00:00:00.500Z", 1).await;
 
     // The store is driven directly here: retention is an Operator action, not something
     // a client can cause over the wire.
