@@ -1,7 +1,7 @@
 name: Secured managed IRC probe
 on:
   push:
-    branches: [work/managed-irc-sdk-probe]
+    branches: [work/managed-irc-sdk-probe, work/managed-private-sam-irc-wire]
   pull_request:
     paths: ['managed-probe/**', '.github/workflows/managed-irc-probe.yml']
 permissions:
@@ -47,3 +47,4 @@ jobs:
           export I2PR_EXTERNAL_APP_BINARY="$GITHUB_WORKSPACE/managed-probe/target/debug/i2pr-irc-managed-probe"
           cargo test --locked -p i2pr-daemon --lib app_runtime_qualification::tests::signed_external_irc_probe_uses_only_sam -- --exact --test-threads=1 --nocapture
           cargo test --locked -p i2pr-daemon --lib app_runtime_qualification::tests::signed_external_irc_probe_local_wire -- --exact --test-threads=1 --nocapture
+          cargo test --locked -p i2pr-daemon --lib app_runtime_qualification::tests::signed_external_irc_probe_private_sam_wire -- --exact --test-threads=1 --nocapture

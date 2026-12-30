@@ -4,7 +4,7 @@ This is an experimental qualification application, not the standalone bouncer.
 It uses the public, revision-pinned I2PR SDK over inherited stdin/stdout and
 qualifies separate SAM-only and LocalService-only capability profiles. It creates and closes one transient SAM
 session through the router-owned private gateway. It neither opens host sockets
-nor starts a runtime, worker thread, public listener, or IRC peer connection.
+nor starts a runtime, worker thread, or public listener. The separate SAM-wire mode creates two transient PRIMARY sessions and their STREAM children inside the same private gateway, uses a bounded four-handle event pump, and exchanges fixed IRC PING/PONG bytes with a synthetic peer owned by the same app. No public router or external peer is contacted; the destination is obtained exclusively from the local transient peer and never recorded.
 It has no operator credentials or chat history. The LocalService probe accepts one synthetic IRC PING through a daemon-owned ephemeral IPv4 loopback listener, parses it with the canonical IRC wire crate, returns only a fixed PONG, then closes and unpublishes. The signed fixture grants only LocalService for this mode; it has neither a SAM grant nor a host socket.
 
 The qualification workflow builds a static ELF, temporarily adds one test to
@@ -17,5 +17,5 @@ instance, not the SAM destination. No LocalService is requested or granted to th
 This is a development-only pinned SDK experiment, not a released dependency
 or installable IRC service. The independent native standalone daemon remains
 the functional bouncer. Managed IRC authentication, production multi-client local service ingress,
-actual SAM IRC peer streaming and stream transport injection, persistent encrypted storage and a single-threaded
+general-purpose SAM IRC peer streaming and stream transport injection, persistent encrypted storage and a single-threaded
 runtime must be qualified before managed bouncer support can be claimed.

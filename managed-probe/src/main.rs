@@ -93,6 +93,134 @@ async fn reply(
     Err("SAM event ceiling exceeded".into())
 }
 
+
+type ProbeSession = Session<BlockingStdin, BlockingStdout>;
+type ProbeError = Box<dyn std::error::Error>;
+
+#[derive(Default)]
+struct SamLines(std::collections::BTreeMap<u32, Vec<u8>>);
+
+impl SamLines {
+    async fn open(&mut self, session: &mut ProbeSession) -> Result<u32, ProbeError> {
+        if self.0.len() >= 4 {
+            return Err("SAM stream ceiling".into());
+        }
+        if sam_wire_mode {
+            private_sam_irc(&mut session).await?;
+            note(&transcript, "sam-irc-wire", serde_json::json!({"pong":true,"closed":4}))?;
+            note(&transcript, "complete", serde_json::json!({}))?;
+            return Ok(());
+        }
+        let stream = session.open(AppService::Sam).await?;
+        if self.0.insert(stream, Vec::new()).is_some() {
+            return Err("duplicate SAM handle".into());
+        }
+        session.send(stream, b"HELLO VERSION MIN=3.3 MAX=3.3\n").await?;
+        let line = self.line(session, stream).await?;
+        if !line.starts_with("HELLO REPLY RESULT=OK") || !line.contains("VERSION=3.3") {
+            return Err("SAM greeting refused".into());
+        }
+        Ok(stream)
+    }
+
+    async fn line(&mut self, session: &mut ProbeSession, stream: u32) -> Result<String, ProbeError> {
+        for _ in 0..128 {
+            let pending = self.0.get_mut(&stream).ok_or("unknown SAM handle")?;
+            if let Some(end) = pending.iter().position(|byte| *byte == b'\n') {
+                return Ok(String::from_utf8(pending.drain(..=end).collect())?);
+            }
+            match session.next_event().await? {
+                AppEvent::Data(frame) => {
+                    let buffer = self.0.get_mut(&frame.stream_id).ok_or("unexpected data handle")?;
+                    if buffer.len().saturating_add(frame.payload.len()) > 4096 {
+                        return Err("SAM read-ahead limit".into());
+                    }
+                    buffer.extend_from_slice(&frame.payload);
+                }
+                AppEvent::Control(HostToAppMessage::StreamClosed { .. }
+                    | HostToAppMessage::StreamReset { .. }) => {
+                    return Err("SAM stream ended before wire proof".into());
+                }
+                AppEvent::Control(_) => {}
+            }
+        }
+        Err("SAM event ceiling".into())
+    }
+}
+
+async fn private_sam_irc(session: &mut ProbeSession) -> Result<(), ProbeError> {
+    let mut lines = SamLines::default();
+    let peer = lines.open(session).await?;
+    session.send(peer, b"SESSION CREATE STYLE=PRIMARY ID=irc-peer DESTINATION=TRANSIENT\n").await?;
+    if !lines.line(session, peer).await?.starts_with("SESSION STATUS RESULT=OK") {
+        return Err("private peer primary refused".into());
+    }
+    session.send(peer, b"SESSION ADD STYLE=STREAM ID=irc-listener FROM_PORT=6667\n").await?;
+    if !lines.line(session, peer).await?.starts_with("SESSION STATUS RESULT=OK") {
+        return Err("private peer child refused".into());
+    }
+    session.send(peer, b"NAMING LOOKUP NAME=ME\n").await?;
+    let naming = lines.line(session, peer).await?;
+    if !naming.starts_with("NAMING REPLY RESULT=OK") {
+        return Err("private destination lookup refused".into());
+    }
+    let destination = naming.split_whitespace()
+        .find_map(|field| field.strip_prefix("VALUE="))
+        .ok_or("private destination absent")?
+        .trim_matches('"');
+    if destination.is_empty() || destination.len() > 2048 ||
+        !destination.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'~' | b'='))
+    {
+        return Err("invalid private destination".into());
+    }
+
+    let client = lines.open(session).await?;
+    session.send(client, b"SESSION CREATE STYLE=PRIMARY ID=irc-client DESTINATION=TRANSIENT\n").await?;
+    if !lines.line(session, client).await?.starts_with("SESSION STATUS RESULT=OK") {
+        return Err("private client primary refused".into());
+    }
+    session.send(client, b"SESSION ADD STYLE=STREAM ID=irc-origin FROM_PORT=6668\n").await?;
+    if !lines.line(session, client).await?.starts_with("SESSION STATUS RESULT=OK") {
+        return Err("private client child refused".into());
+    }
+    let accept = lines.open(session).await?;
+    session.send(accept, b"STREAM ACCEPT ID=irc-listener\n").await?;
+    let connect = lines.open(session).await?;
+    let command = format!("STREAM CONNECT ID=irc-origin DESTINATION={destination} TO_PORT=6667\n");
+    session.send(connect, command.as_bytes()).await?;
+    if !lines.line(session, connect).await?.starts_with("STREAM STATUS RESULT=OK") ||
+        !lines.line(session, accept).await?.starts_with("STREAM STATUS RESULT=OK") ||
+        !lines.line(session, accept).await?.starts_with("DESTINATION=")
+    {
+        return Err("private stream establishment refused".into());
+    }
+    session.send(connect, b"PING :private-irc-fixture\r\n").await?;
+    let line = lines.line(session, accept).await?;
+    let ping = i2pr_irc_wire::Message::parse(line.as_bytes()).map_err(|_| "invalid private PING")?;
+    if ping.command != b"PING" || ping.params.as_slice() != [b"private-irc-fixture".to_vec()]
+        || ping.prefix.is_some() || !ping.tags.is_empty()
+    {
+        return Err("unexpected private PING".into());
+    }
+    let expected = b":bouncer PONG bouncer :private-irc-fixture\r\n";
+    session.send(accept, expected).await?;
+    let pong = lines.line(session, connect).await?;
+    if pong.as_bytes() != expected {
+        return Err("private PONG mismatch".into());
+    }
+    let parsed = i2pr_irc_wire::Message::parse(pong.as_bytes()).map_err(|_| "invalid private PONG")?;
+    if parsed.command != b"PONG" {
+        return Err("private PONG command mismatch".into());
+    }
+    if lines.0.values().any(|pending| !pending.is_empty()) {
+        return Err("unexpected trailing private data".into());
+    }
+    for stream in [connect, accept, client, peer] {
+        session.close_stream(stream).await?;
+    }
+    Ok(())
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut app = None;
     let mut instance = None;
@@ -111,6 +239,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let app = app.ok_or("missing app identity")?;
     let wire_mode = app.as_str().ends_with(".wire");
+    let sam_wire_mode = app.as_str().ends_with(".samwire");
     let instance = instance.filter(|id| *id != 0).ok_or("missing launch identity")?;
     let data = PathBuf::from(std::env::var_os("I2PR_APP_DATA_DIR").ok_or("missing app data directory")?);
     let transcript = data.join(format!("transcript-{}-{instance}.jsonl", app.as_str()));
