@@ -66,7 +66,7 @@ class Peer(socketserver.StreamRequestHandler):
                 with self.server.lock:
                     assert owned not in self.server.sessions
                     self.server.sessions.add(owned)
-                send(b"SESSION STATUS RESULT=OK DESTINATION=" + b"Q" * 600)
+                send(b"SESSION STATUS RESULT=OK ID=" + owned + b" DESTINATION=" + b"Q" * 600)
                 assert not receive(), "unexpected session control payload"
             elif request.startswith(b"STREAM CONNECT "):
                 with self.server.lock:
@@ -152,12 +152,12 @@ def connect(port, proc):
 def until(stream, needle):
     deadline = time.monotonic() + TIMEOUT
     data = bytearray()
-    while needle not in data and time.monotonic() < deadline:
+    while (needle not in data or b"\r\n" not in data[data.find(needle):]) and time.monotonic() < deadline:
         chunk = stream.recv(8192)
         assert chunk, "local stream closed before expected response"
         data.extend(chunk)
         assert len(data) <= 262144, "local response exceeded fixture limit"
-    assert needle in data, "expected local response missing"
+    assert needle in data and b"\r\n" in data[data.find(needle):], "expected local response missing"
     return bytes(data)
 
 
