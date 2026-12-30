@@ -3,7 +3,7 @@ use i2pr_irc_store::{Store, StoreKey, StoreOpenOptions, StorePath};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
 };
 use subtle::ConstantTimeEq;
@@ -25,11 +25,7 @@ enum InitStage {
 
 impl LocalVerifier {
     pub fn load(path: &Path) -> Result<Self, String> {
-        check_private_file(path)?;
-        let bytes = fs::read(path).map_err(|_| "cannot read operator verifier".to_owned())?;
-        if bytes.len() > 256 {
-            return Err("operator verifier is invalid".to_owned());
-        }
+        let bytes = read_private_bounded(path, 256)?;
         let text =
             std::str::from_utf8(&bytes).map_err(|_| "operator verifier is invalid".to_owned())?;
         let mut digest = None;
@@ -154,8 +150,7 @@ pub fn state_is_incomplete(state_dir: &Path) -> bool {
 }
 
 fn read_private_key(path: &Path) -> Result<[u8; 32], String> {
-    check_private_file(path)?;
-    let mut bytes = Zeroizing::new(fs::read(path).map_err(|_| "cannot read store key".to_owned())?);
+    let mut bytes = read_private_bounded(path, 32)?;
     let key: [u8; 32] = bytes
         .as_slice()
         .try_into()
@@ -290,6 +285,45 @@ fn decode_hex_digest(value: &str) -> Result<[u8; 32], String> {
             u8::from_str_radix(pair, 16).map_err(|_| "operator verifier is invalid".to_owned())?;
     }
     Ok(output)
+}
+
+pub fn read_private_bounded(path: &Path, limit: usize) -> Result<Zeroizing<Vec<u8>>, String> {
+    ensure_supported_platform()?;
+    check_private_file(path)?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(path)
+        .map_err(|_| "private file is unavailable".to_owned())?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| "private file metadata is unavailable".to_owned())?;
+    if !metadata.is_file() {
+        return Err("private file path is unsafe".to_owned());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.uid() != unsafe_uid() || metadata.mode() & 0o077 != 0 {
+            return Err("private file ownership or permissions are unsafe".to_owned());
+        }
+    }
+    if metadata.len() > limit as u64 {
+        return Err("private file exceeds size limit".to_owned());
+    }
+    let mut bytes = Zeroizing::new(Vec::new());
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "cannot read private file".to_owned())?;
+    if bytes.len() > limit {
+        return Err("private file exceeds size limit".to_owned());
+    }
+    Ok(bytes)
 }
 
 pub fn check_private_file(path: &Path) -> Result<(), String> {
@@ -471,6 +505,13 @@ mod tests {
         assert!(read_private_key(&link).is_err());
         fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(read_private_key(&target).is_err());
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&target, [0u8; 33]).unwrap();
+        assert!(read_private_key(&target).is_err());
+        assert!(read_private_bounded(&target, 32).is_err());
+        assert_eq!(read_private_bounded(&target, 33).unwrap().len(), 33);
+        fs::write(&target, [0u8; 257]).unwrap();
+        assert!(LocalVerifier::load(&target).is_err());
         let _ = fs::remove_dir_all(dir);
     }
 }
