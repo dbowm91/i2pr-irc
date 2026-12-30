@@ -105,12 +105,6 @@ impl SamLines {
         if self.0.len() >= 4 {
             return Err("SAM stream ceiling".into());
         }
-        if sam_wire_mode {
-            private_sam_irc(&mut session).await?;
-            note(&transcript, "sam-irc-wire", serde_json::json!({"pong":true,"closed":4}))?;
-            note(&transcript, "complete", serde_json::json!({}))?;
-            return Ok(());
-        }
         let stream = session.open(AppService::Sam).await?;
         if self.0.insert(stream, Vec::new()).is_some() {
             return Err("duplicate SAM handle".into());
@@ -291,6 +285,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             return Err("unexpected effective capability set".into());
         }
         note(&transcript, "capabilities", serde_json::json!(["Sam"]))?;
+        if sam_wire_mode {
+            private_sam_irc(&mut session).await?;
+            note(&transcript, "sam-irc-wire", serde_json::json!({"pong":true,"closed":4}))?;
+            note(&transcript, "complete", serde_json::json!({}))?;
+            return Ok(());
+        }
         let stream = session.open(AppService::Sam).await?;
         session.send(stream, b"HELLO VERSION MIN=3.1 MAX=3.1\r\n").await?;
         let hello = reply(&mut session, stream).await?;
