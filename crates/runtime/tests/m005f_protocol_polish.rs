@@ -252,6 +252,41 @@ where
     }
 }
 
+async fn wait_for_retained_message(runtime: &Runtime, body: &[u8]) {
+    let handle = runtime._store.handle_clone();
+    let buffer = handle
+        .resolve_buffer(NetworkId(1), BufferKind::Channel, "#room")
+        .await
+        .expect("history buffer resolves")
+        .buffer;
+    tokio::time::timeout(CEILING, async {
+        loop {
+            let events = handle
+                .query_history(&HistoryQuery {
+                    buffer,
+                    bound: HistoryQueryBound {
+                        after: None,
+                        before: None,
+                        limit: 10,
+                    },
+                })
+                .await
+                .expect("history reads");
+            if events.iter().any(|event| {
+                event
+                    .payload
+                    .windows(body.len())
+                    .any(|window| window == body)
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("upstream message becomes durable");
+}
+
 struct Client {
     end: ScriptedStream,
     _script: i2pr_irc_testkit::FaultController,
@@ -1031,7 +1066,7 @@ async fn history_replay_carries_a_time_only_for_a_session_that_asked() {
         .write_all(b":alice!u@h PRIVMSG #room :replayed line\r\n")
         .await
         .expect("upstream writes");
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    wait_for_retained_message(&runtime, b"replayed line").await;
 
     let mut stamped = register(
         &runtime,
@@ -1375,7 +1410,7 @@ async fn a_local_message_enters_history_once_on_the_echo_and_is_labelled_outgoin
         .write_all(b"@time=2026-01-01T00:00:00.000Z :bot!u@h PRIVMSG #room :mine\r\n")
         .await
         .expect("upstream echoes");
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    wait_for_retained_message(&runtime, b"mine").await;
 
     let after = search.mark();
     search.send("SEARCH in=#room text=mine\r\n").await;
@@ -1419,14 +1454,17 @@ async fn an_unstamped_message_from_our_own_nick_is_not_treated_as_a_confirmation
         .write_all(b":bot!u@h PRIVMSG #room :not actually ours\r\n")
         .await
         .expect("upstream writes");
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    wait_for_retained_message(&runtime, b"not actually ours").await;
 
     let mut search = register(&runtime, NetworkId(1), SessionId(2), "soju.im/search batch").await;
     let mark = search.mark();
     search.send("SEARCH in=#room text=actually\r\n").await;
     search.await_new(mark, "BATCH -").await;
     assert!(
-        search.since(mark).contains("not actually ours"),
+        search
+            .since(mark)
+            .lines()
+            .any(|line| line.contains("SOV SEARCH") && line.contains("not actually ours")),
         "an unstamped line is still conversation and is retained: {:?}",
         search.since(mark)
     );
