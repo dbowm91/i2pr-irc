@@ -14,3 +14,4 @@ i2pr-app-proto = { git = "https://github.com/dbowm91/i2pr", rev = "c3f8c485940db
 futures-executor = "0.3"
 tokio = { version = "1.48", default-features = false, features = ["io-util"] }
 serde_json = "1"
+i2pr-irc-wire = { path = "../crates/wire" }
