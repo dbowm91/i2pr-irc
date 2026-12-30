@@ -145,7 +145,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             let incoming = incoming.ok_or("wire connection not offered")?;
             let line = reply(&mut session, incoming).await?;
-            let request = i2pr_irc_wire::Message::parse(line.as_bytes())?;
+            let request = i2pr_irc_wire::Message::parse(line.as_bytes())
+                .map_err(|_| "invalid local IRC wire frame")?;
             if request.command != b"PING" || request.params.as_slice() != [b"managed-irc-fixture".to_vec()]
                 || request.prefix.is_some() || !request.tags.is_empty() {
                 return Err("unexpected local IRC fixture frame".into());
