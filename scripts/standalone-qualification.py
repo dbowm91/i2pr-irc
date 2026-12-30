@@ -191,7 +191,7 @@ def main(binary):
                     until(denied, b"464 ")
                 with connect(port, proc) as client:
                     authenticate(client, token, b"operator", b"operator")
-                    client.sendall(b"BOUNCER ADDNETWORK name=fixture host=fixture.i2p nick=bot\r\n")
+                    client.sendall(b"BOUNCER ADDNETWORK name=fixture host=fixture.i2p nickname=bot\r\n")
                     network = re.search(rb"Added network (\d+)", until(client, b"Added network "))
                     assert network, "network creation failed"
                     network_id = network.group(1).decode()
