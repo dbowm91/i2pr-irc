@@ -110,6 +110,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let app = app.ok_or("missing app identity")?;
+    let wire_mode = app.as_str().ends_with(".wire");
     let instance = instance.filter(|id| *id != 0).ok_or("missing launch identity")?;
     let data = PathBuf::from(std::env::var_os("I2PR_APP_DATA_DIR").ok_or("missing app data directory")?);
     let transcript = data.join(format!("transcript-{}-{instance}.jsonl", app.as_str()));
@@ -123,6 +124,39 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             instance.to_string(),
         ).await?;
         let capabilities = session.capabilities().collect::<Vec<_>>();
+        if wire_mode {
+            if capabilities != [Capability::LocalService] {
+                return Err("unexpected wire capability set".into());
+            }
+            note(&transcript, "capabilities", serde_json::json!(["LocalService"]))?;
+            let (service, port) = session.publish_local_service("irc-probe".to_owned(), None).await?;
+            note(&transcript, "irc-listening", serde_json::json!({"port":port}))?;
+            let mut incoming = None;
+            for _ in 0..128 {
+                match session.next_event().await? {
+                    AppEvent::Control(HostToAppMessage::LocalServiceIncoming { service_id, stream_id })
+                        if service_id == service => {
+                        incoming = Some(stream_id);
+                        break;
+                    }
+                    AppEvent::Control(_) => {}
+                    AppEvent::Data(_) => return Err("unexpected unsolicited data".into()),
+                }
+            }
+            let incoming = incoming.ok_or("wire connection not offered")?;
+            let line = reply(&mut session, incoming).await?;
+            let request = i2pr_irc_wire::Message::parse(line.as_bytes())?;
+            if request.command != b"PING" || request.params.as_slice() != [b"managed-irc-fixture".to_vec()]
+                || request.prefix.is_some() || !request.tags.is_empty() {
+                return Err("unexpected local IRC fixture frame".into());
+            }
+            session.send(incoming, b":bouncer PONG bouncer :managed-irc-fixture\r\n").await?;
+            session.close_stream(incoming).await?;
+            session.unpublish_local_service(service).await?;
+            note(&transcript, "irc-wire", serde_json::json!({"pong":true}))?;
+            note(&transcript, "complete", serde_json::json!({}))?;
+            return Ok(());
+        }
         if capabilities != [Capability::Sam] {
             return Err("unexpected effective capability set".into());
         }
