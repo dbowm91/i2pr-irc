@@ -1846,24 +1846,21 @@ fn no_durable_row_records_a_session_id_or_generation() {
 // These tests pin the corrected behaviour, which is that the loss is either reported
 // or ends that one attachment -- never neither.
 
-/// Fills the owner's bounded upstream queue by flooding a client while the fixture
-/// refuses to absorb the traffic.
-async fn saturate_upstream_queue(client: &mut DrainingClient, lines: u32) {
-    let mut chunk = String::new();
-    for index in 0..lines {
-        chunk.push_str(&format!("PRIVMSG #room :saturate {index}\r\n"));
-        if chunk.len() >= 128 {
-            client.write_line(&chunk).await;
-            chunk.clear();
-            // Paced deliberately. A client that outruns the owner's bounded
-            // session-event queue is refused at *that* boundary, which would test a
-            // different ceiling than the one under examination here.
-            tokio::time::sleep(Duration::from_millis(1)).await;
+/// Fills the upstream queue without flooding the downstream refusal queue.
+async fn saturate_upstream_queue(client: &mut DrainingClient, owner: &Online) {
+    let before = owner.snapshot.borrow().upstream_rejected;
+    for index in 0..600 {
+        client
+            .write_line(&format!("PRIVMSG #room :saturate {index}\r\n"))
+            .await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        if owner.snapshot.borrow().upstream_rejected > before {
+            client.wait_for(b"could not accept that command").await;
+            assert_eq!(owner.snapshot.borrow().attached_sessions, 1);
+            return;
         }
     }
-    if !chunk.is_empty() {
-        client.write_line(&chunk).await;
-    }
+    panic!("upstream queue never refused an intent");
 }
 
 #[tokio::test]
@@ -1887,7 +1884,7 @@ async fn a_command_refused_by_the_upstream_queue_is_reported_and_never_replayed(
 
     // Deliberately do not drain upstream. The queue fills, and past its ceiling the
     // client's own commands are refused.
-    saturate_upstream_queue(&mut client, 600).await;
+    saturate_upstream_queue(&mut client, &owner).await;
     client.wait_for(b"could not accept that command").await;
     let notice = String::from_utf8_lossy(&client.bytes()).into_owned();
     assert!(
@@ -1936,7 +1933,7 @@ async fn a_committed_join_converges_after_its_first_enqueue_is_refused() {
 
     // Saturate the upstream queue with ordinary chat, then ask to join a channel. The
     // database commit succeeds even though the wire write cannot.
-    saturate_upstream_queue(&mut client, 600).await;
+    saturate_upstream_queue(&mut client, &owner).await;
     client.write_line("JOIN #late\r\n").await;
 
     // The durable intent is recorded even though nothing was written upstream.
@@ -2017,7 +2014,7 @@ async fn a_committed_part_converges_after_its_first_enqueue_is_refused() {
     client_register(&mut client, "bot").await;
     let mut client = DrainingClient::start(client);
 
-    saturate_upstream_queue(&mut client, 600).await;
+    saturate_upstream_queue(&mut client, &owner).await;
     client.write_line("PART #room\r\n").await;
 
     tokio::time::timeout(Duration::from_secs(10), async {
