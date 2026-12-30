@@ -797,18 +797,20 @@ async fn a_detached_client_can_reattach_and_is_told_the_truth_again() {
 
     let (_session, mut first) = owner.attach_with(ClientId(1), 2048).await;
     client_register(&mut first, "bot").await;
-    let flood_target = owner.snapshot.borrow().upstream_events_seen + 2_000;
-    flood_upstream(&mut owner, 2_000).await;
-
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while owner.snapshot.borrow().fanout_detached == 0 {
-            tokio::time::sleep(Duration::from_millis(2)).await;
+    for _ in 0..20 {
+        let flood_target = owner.snapshot.borrow().upstream_events_seen + 100;
+        flood_upstream(&mut owner, 100).await;
+        owner.wait_for_upstream_events(flood_target).await;
+        if owner.snapshot.borrow().fanout_detached > 0 {
+            break;
         }
-    })
-    .await
-    .expect("the overloaded client is eventually detached");
+    }
+    assert_eq!(
+        owner.snapshot.borrow().fanout_detached,
+        1,
+        "the overloaded client is eventually detached"
+    );
     drop(first);
-    owner.wait_for_upstream_events(flood_target).await;
 
     // A replacement is a fresh ephemeral attachment under the same durable lineage. It
     // gets a full projection rather than a resumption, because the bouncer cannot know
@@ -2158,13 +2160,19 @@ async fn a_marker_set_by_one_session_reaches_the_operators_other_session() {
     // Retained history, carrying the upstream server-time the setter will name. The
     // marker resolves against the protocol timestamp, not the local receive time, which
     // is the whole point of preserving server-time exactly.
+    let recorded_before = owner.snapshot.borrow().history_recorded;
     owner
         .upstream()
         .write_all(b"@time=2024-01-01T00:00:00.000Z :alice!u@h PRIVMSG #room :first message\r\n")
         .await
         .expect("upstream writable");
-    owner.wait_for_upstream_events(1).await;
-    owner.settle().await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while owner.snapshot.borrow().history_recorded <= recorded_before {
+            owner.snapshot.changed().await.expect("owner alive");
+        }
+    })
+    .await
+    .expect("the marker target is durably recorded");
 
     // Both clients were just told their current marker, which is `*`: nothing has been
     // read yet. That initial value must not be mistaken for the update below.
