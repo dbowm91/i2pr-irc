@@ -797,6 +797,7 @@ async fn a_detached_client_can_reattach_and_is_told_the_truth_again() {
 
     let (_session, mut first) = owner.attach_with(ClientId(1), 2048).await;
     client_register(&mut first, "bot").await;
+    let flood_target = owner.snapshot.borrow().upstream_events_seen + 2_000;
     flood_upstream(&mut owner, 2_000).await;
 
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -807,6 +808,7 @@ async fn a_detached_client_can_reattach_and_is_told_the_truth_again() {
     .await
     .expect("the overloaded client is eventually detached");
     drop(first);
+    owner.wait_for_upstream_events(flood_target).await;
 
     // A replacement is a fresh ephemeral attachment under the same durable lineage. It
     // gets a full projection rather than a resumption, because the bouncer cannot know
@@ -833,8 +835,12 @@ async fn a_detached_client_can_reattach_and_is_told_the_truth_again() {
         "the marker must follow the JOIN it annotates: {welcome}"
     );
     let reattached = DrainingClient::start(reattached);
-    flood_upstream(&mut owner, 2).await;
-    reattached.wait_for(b"flood 0").await;
+    owner
+        .upstream()
+        .write_all(b":a!u@h PRIVMSG #room :after reattachment\r\n")
+        .await
+        .expect("upstream writes fresh live message");
+    reattached.wait_for(b"after reattachment").await;
     assert_eq!(
         owner.snapshot.borrow().fanout_detached,
         1,

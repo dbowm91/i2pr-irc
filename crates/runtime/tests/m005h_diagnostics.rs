@@ -651,7 +651,7 @@ async fn read_until(stream: &mut ScriptedStream, needle: &[u8]) -> String {
 async fn sync(runtime: &mut Runtime, peer: usize, client: &mut Client) {
     let mark = client.mark();
     runtime
-        .send_upstream(peer, ":sync!u@h PRIVMSG #room :barrier\r\n")
+        .send_upstream(peer, ":sync!u@h PRIVMSG bot :barrier\r\n")
         .await;
     client.await_new(mark, "barrier").await;
 }
@@ -674,6 +674,7 @@ async fn config(client: &mut Client, argument: &str) -> String {
     // bouncer ever chunked a line across two NOTICEs this would silently produce garbage,
     // which is why the harness reassembles rather than reaching for a single frame.
     raw.lines()
+        .filter_map(|line| line.strip_prefix(":BouncerServ NOTICE "))
         .filter_map(|line| line.split_once(" :").map(|(_, text)| text))
         .collect::<Vec<_>>()
         .join("\r\n")
