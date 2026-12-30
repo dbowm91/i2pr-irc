@@ -142,17 +142,21 @@ impl SamLines {
     }
 }
 
-async fn private_sam_irc(session: &mut ProbeSession) -> Result<(), ProbeError> {
+async fn private_sam_irc(session: &mut ProbeSession, transcript: &Path) -> Result<(), ProbeError> {
     let mut lines = SamLines::default();
+    note(transcript, "sam-wire-phase", serde_json::json!("open-peer"))?;
     let peer = lines.open(session).await?;
+    note(transcript, "sam-wire-phase", serde_json::json!("create-peer"))?;
     session.send(peer, b"SESSION CREATE STYLE=PRIMARY ID=irc-peer DESTINATION=TRANSIENT\n").await?;
     if !lines.line(session, peer).await?.starts_with("SESSION STATUS RESULT=OK") {
         return Err("private peer primary refused".into());
     }
+    note(transcript, "sam-wire-phase", serde_json::json!("child-peer"))?;
     session.send(peer, b"SESSION ADD STYLE=STREAM ID=irc-listener FROM_PORT=6667\n").await?;
     if !lines.line(session, peer).await?.starts_with("SESSION STATUS RESULT=OK") {
         return Err("private peer child refused".into());
     }
+    note(transcript, "sam-wire-phase", serde_json::json!("lookup-peer"))?;
     session.send(peer, b"NAMING LOOKUP NAME=ME\n").await?;
     let naming = lines.line(session, peer).await?;
     if !naming.starts_with("NAMING REPLY RESULT=OK") {
@@ -168,18 +172,25 @@ async fn private_sam_irc(session: &mut ProbeSession) -> Result<(), ProbeError> {
         return Err("invalid private destination".into());
     }
 
+    note(transcript, "sam-wire-phase", serde_json::json!("open-client"))?;
     let client = lines.open(session).await?;
+    note(transcript, "sam-wire-phase", serde_json::json!("create-client"))?;
     session.send(client, b"SESSION CREATE STYLE=PRIMARY ID=irc-client DESTINATION=TRANSIENT\n").await?;
     if !lines.line(session, client).await?.starts_with("SESSION STATUS RESULT=OK") {
         return Err("private client primary refused".into());
     }
+    note(transcript, "sam-wire-phase", serde_json::json!("child-client"))?;
     session.send(client, b"SESSION ADD STYLE=STREAM ID=irc-origin FROM_PORT=6668\n").await?;
     if !lines.line(session, client).await?.starts_with("SESSION STATUS RESULT=OK") {
         return Err("private client child refused".into());
     }
+    note(transcript, "sam-wire-phase", serde_json::json!("open-accept"))?;
     let accept = lines.open(session).await?;
+    note(transcript, "sam-wire-phase", serde_json::json!("accept"))?;
     session.send(accept, b"STREAM ACCEPT ID=irc-listener\n").await?;
+    note(transcript, "sam-wire-phase", serde_json::json!("open-connect"))?;
     let connect = lines.open(session).await?;
+    note(transcript, "sam-wire-phase", serde_json::json!("connect"))?;
     let command = format!("STREAM CONNECT ID=irc-origin DESTINATION={destination} TO_PORT=6667\n");
     session.send(connect, command.as_bytes()).await?;
     if !lines.line(session, connect).await?.starts_with("STREAM STATUS RESULT=OK") ||
@@ -188,7 +199,9 @@ async fn private_sam_irc(session: &mut ProbeSession) -> Result<(), ProbeError> {
     {
         return Err("private stream establishment refused".into());
     }
+    note(transcript, "sam-wire-phase", serde_json::json!("send-ping"))?;
     session.send(connect, b"PING :private-irc-fixture\r\n").await?;
+    note(transcript, "sam-wire-phase", serde_json::json!("receive-ping"))?;
     let line = lines.line(session, accept).await?;
     let ping = i2pr_irc_wire::Message::parse(line.as_bytes()).map_err(|_| "invalid private PING")?;
     if ping.command != b"PING" || ping.params.as_slice() != [b"private-irc-fixture".to_vec()]
@@ -197,7 +210,9 @@ async fn private_sam_irc(session: &mut ProbeSession) -> Result<(), ProbeError> {
         return Err("unexpected private PING".into());
     }
     let expected = b":bouncer PONG bouncer :private-irc-fixture\r\n";
+    note(transcript, "sam-wire-phase", serde_json::json!("send-pong"))?;
     session.send(accept, expected).await?;
+    note(transcript, "sam-wire-phase", serde_json::json!("receive-pong"))?;
     let pong = lines.line(session, connect).await?;
     if pong.as_bytes() != expected {
         return Err("private PONG mismatch".into());
@@ -209,6 +224,7 @@ async fn private_sam_irc(session: &mut ProbeSession) -> Result<(), ProbeError> {
     if lines.0.values().any(|pending| !pending.is_empty()) {
         return Err("unexpected trailing private data".into());
     }
+    note(transcript, "sam-wire-phase", serde_json::json!("close-handles"))?;
     for stream in [connect, accept, client, peer] {
         session.close_stream(stream).await?;
     }
@@ -286,7 +302,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         note(&transcript, "capabilities", serde_json::json!(["Sam"]))?;
         if sam_wire_mode {
-            private_sam_irc(&mut session).await?;
+            if private_sam_irc(&mut session, &transcript).await.is_err() {
+                note(&transcript, "sam-wire-failed", serde_json::json!({}))?;
+                return Err("private SAM wire qualification failed".into());
+            }
             note(&transcript, "sam-irc-wire", serde_json::json!({"pong":true,"closed":4}))?;
             note(&transcript, "complete", serde_json::json!({}))?;
             return Ok(());
