@@ -32,10 +32,7 @@ struct Config {
 
 impl Config {
     fn parse(path: &Path) -> Result<Self, String> {
-        let bytes = fs::read(path).map_err(|_| "cannot read configuration".to_owned())?;
-        if bytes.len() > MAX_CONFIG_BYTES {
-            return Err("configuration exceeds size limit".to_owned());
-        }
+        let bytes = bootstrap::read_private_bounded(path, MAX_CONFIG_BYTES)?;
         let source =
             std::str::from_utf8(&bytes).map_err(|_| "configuration is not UTF-8".to_owned())?;
         let mut values = std::collections::BTreeMap::new();
@@ -509,6 +506,11 @@ mod tests {
             "version=1\nstate_dir=private\nsam_bridge=127.0.0.1:7656\ncredential_file=private/operator.verifier\nencryption=plaintext\n",
         )
         .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        }
         let config = Config::parse(&file).unwrap();
         assert_eq!(
             config.state_dir,
@@ -526,6 +528,8 @@ mod tests {
         fs::write(&file, "version=1\nsam_bridge=router.i2p:7656\n").unwrap();
         assert!(Config::parse(&file).is_err());
         fs::write(&file, "version=1\nlistener=0.0.0.0:6667\n").unwrap();
+        assert!(Config::parse(&file).is_err());
+        fs::write(&file, vec![b'x'; MAX_CONFIG_BYTES + 1]).unwrap();
         assert!(Config::parse(&file).is_err());
         let _ = fs::remove_dir_all(dir);
     }

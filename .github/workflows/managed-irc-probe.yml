@@ -1,0 +1,49 @@
+name: Secured managed IRC probe
+on:
+  push:
+    branches: [work/managed-irc-sdk-probe]
+  pull_request:
+    paths: ['managed-probe/**', '.github/workflows/managed-irc-probe.yml']
+permissions:
+  contents: read
+jobs:
+  signed-secured:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: dbowm91/i2pr
+          ref: c3f8c485940db45907d8f4e392443e71bd9e5c2a
+          path: router
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        with:
+          toolchain: '1.89.0'
+      - name: Build external static application
+        run: |
+          cargo rustc --manifest-path managed-probe/Cargo.toml -- -C target-feature=+crt-static
+          file managed-probe/target/debug/i2pr-irc-managed-probe
+          readelf -l managed-probe/target/debug/i2pr-irc-managed-probe
+          if readelf -l managed-probe/target/debug/i2pr-irc-managed-probe | grep -q INTERP; then exit 1; fi
+      - name: Adapt the exact test-only signed-package harness
+        run: |
+          cd router
+          test "$(git rev-parse HEAD)" = c3f8c485940db45907d8f4e392443e71bd9e5c2a
+          cd ..
+          python3 managed-probe/qualify.py router
+          cd router
+          git diff --stat
+          test "$(git diff --name-only)" = crates/i2pr-daemon/src/app_runtime_qualification.rs
+      - name: Build canonical manager and apphost
+        working-directory: router
+        run: cargo build --locked -p i2pr-app-fixture -p i2pr-apphost -p i2pr-appd -p i2pr-appctl
+      - name: Qualify signed secured external probe through real manager
+        working-directory: router
+        run: |
+          export I2PR_EXTERNAL_APP_BINARY="$GITHUB_WORKSPACE/managed-probe/target/debug/i2pr-irc-managed-probe"
+          cargo test --locked -p i2pr-daemon --lib app_runtime_qualification::tests::signed_external_irc_probe_uses_only_sam -- --exact --test-threads=1 --nocapture
+          cargo test --locked -p i2pr-daemon --lib app_runtime_qualification::tests::signed_external_irc_probe_local_wire -- --exact --test-threads=1 --nocapture

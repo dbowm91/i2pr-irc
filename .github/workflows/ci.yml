@@ -1,0 +1,59 @@
+name: Native verification
+on:
+  push:
+    branches: [main, 'work/**']
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  unix:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, rust: '1.88.0' }
+          - { runner: ubuntu-24.04, rust: '1.89.0' }
+          - { runner: macos-26, rust: '1.89.0' }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        with:
+          toolchain: ${{ matrix.rust }}
+          components: rustfmt, clippy
+      - run: sh scripts/verify.sh full
+      - run: cargo build --locked -p i2pr-irc-daemon
+      - run: python3 scripts/standalone-qualification.py target/debug/i2pr-irc
+  current-stable-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        with:
+          toolchain: stable
+      - run: cargo check --workspace --locked --all-targets --all-features
+  windows-build:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        with:
+          toolchain: stable
+      - run: cargo check --workspace --locked --all-targets --all-features
+      - run: cargo build --locked -p i2pr-irc-daemon
+      - shell: pwsh
+        run: |
+          & target/debug/i2pr-irc.exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $result = & target/debug/i2pr-irc.exe init --config "${{ runner.temp }}/irc-unsupported.conf" 2>&1
+          if ($LASTEXITCODE -eq 0 -or $result -notmatch "unsupported on this platform") { throw "Expected explicit platform refusal" }
+          exit 0

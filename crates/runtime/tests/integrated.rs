@@ -797,15 +797,19 @@ async fn a_detached_client_can_reattach_and_is_told_the_truth_again() {
 
     let (_session, mut first) = owner.attach_with(ClientId(1), 2048).await;
     client_register(&mut first, "bot").await;
-    flood_upstream(&mut owner, 2_000).await;
-
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while owner.snapshot.borrow().fanout_detached == 0 {
-            tokio::time::sleep(Duration::from_millis(2)).await;
+    for _ in 0..20 {
+        let flood_target = owner.snapshot.borrow().upstream_events_seen + 100;
+        flood_upstream(&mut owner, 100).await;
+        owner.wait_for_upstream_events(flood_target).await;
+        if owner.snapshot.borrow().fanout_detached > 0 {
+            break;
         }
-    })
-    .await
-    .expect("the overloaded client is eventually detached");
+    }
+    assert_eq!(
+        owner.snapshot.borrow().fanout_detached,
+        1,
+        "the overloaded client is eventually detached"
+    );
     drop(first);
 
     // A replacement is a fresh ephemeral attachment under the same durable lineage. It
@@ -833,8 +837,12 @@ async fn a_detached_client_can_reattach_and_is_told_the_truth_again() {
         "the marker must follow the JOIN it annotates: {welcome}"
     );
     let reattached = DrainingClient::start(reattached);
-    flood_upstream(&mut owner, 2).await;
-    reattached.wait_for(b"flood 0").await;
+    owner
+        .upstream()
+        .write_all(b":a!u@h PRIVMSG #room :after reattachment\r\n")
+        .await
+        .expect("upstream writes fresh live message");
+    reattached.wait_for(b"after reattachment").await;
     assert_eq!(
         owner.snapshot.borrow().fanout_detached,
         1,
@@ -1086,7 +1094,9 @@ async fn store_pressure_degrades_storage_only_and_creates_no_side_queue() {
     // Every history-eligible line is *accounted for*: recorded, skipped, or dropped
     // and counted. A line that simply vanished would leave no trace, which is the
     // failure mode a bounded drop exists to avoid.
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let deadline = std::time::Instant::now() + Duration::from_secs(90);
+    let mut progress_deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let mut last_accounted = 0;
     loop {
         let accounted = {
             let snapshot = owner.snapshot.borrow();
@@ -1095,8 +1105,12 @@ async fn store_pressure_degrades_storage_only_and_creates_no_side_queue() {
         if accounted >= FLOOD {
             break;
         }
+        if accounted > last_accounted {
+            last_accounted = accounted;
+            progress_deadline = std::time::Instant::now() + Duration::from_secs(30);
+        }
         assert!(
-            std::time::Instant::now() < deadline,
+            std::time::Instant::now() < deadline && std::time::Instant::now() < progress_deadline,
             "ingestion stalled at {accounted} of {FLOOD} accounted lines: {:?}",
             owner.snapshot.borrow()
         );
@@ -1846,24 +1860,21 @@ fn no_durable_row_records_a_session_id_or_generation() {
 // These tests pin the corrected behaviour, which is that the loss is either reported
 // or ends that one attachment -- never neither.
 
-/// Fills the owner's bounded upstream queue by flooding a client while the fixture
-/// refuses to absorb the traffic.
-async fn saturate_upstream_queue(client: &mut DrainingClient, lines: u32) {
-    let mut chunk = String::new();
-    for index in 0..lines {
-        chunk.push_str(&format!("PRIVMSG #room :saturate {index}\r\n"));
-        if chunk.len() >= 128 {
-            client.write_line(&chunk).await;
-            chunk.clear();
-            // Paced deliberately. A client that outruns the owner's bounded
-            // session-event queue is refused at *that* boundary, which would test a
-            // different ceiling than the one under examination here.
-            tokio::time::sleep(Duration::from_millis(1)).await;
+/// Fills the upstream queue without flooding the downstream refusal queue.
+async fn saturate_upstream_queue(client: &mut DrainingClient, owner: &Online) {
+    let before = owner.snapshot.borrow().upstream_rejected;
+    for index in 0..600 {
+        client
+            .write_line(&format!("PRIVMSG #room :saturate {index}\r\n"))
+            .await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        if owner.snapshot.borrow().upstream_rejected > before {
+            client.wait_for(b"could not accept that command").await;
+            assert_eq!(owner.snapshot.borrow().attached_sessions, 1);
+            return;
         }
     }
-    if !chunk.is_empty() {
-        client.write_line(&chunk).await;
-    }
+    panic!("upstream queue never refused an intent");
 }
 
 #[tokio::test]
@@ -1887,7 +1898,7 @@ async fn a_command_refused_by_the_upstream_queue_is_reported_and_never_replayed(
 
     // Deliberately do not drain upstream. The queue fills, and past its ceiling the
     // client's own commands are refused.
-    saturate_upstream_queue(&mut client, 600).await;
+    saturate_upstream_queue(&mut client, &owner).await;
     client.wait_for(b"could not accept that command").await;
     let notice = String::from_utf8_lossy(&client.bytes()).into_owned();
     assert!(
@@ -1936,7 +1947,7 @@ async fn a_committed_join_converges_after_its_first_enqueue_is_refused() {
 
     // Saturate the upstream queue with ordinary chat, then ask to join a channel. The
     // database commit succeeds even though the wire write cannot.
-    saturate_upstream_queue(&mut client, 600).await;
+    saturate_upstream_queue(&mut client, &owner).await;
     client.write_line("JOIN #late\r\n").await;
 
     // The durable intent is recorded even though nothing was written upstream.
@@ -2017,7 +2028,7 @@ async fn a_committed_part_converges_after_its_first_enqueue_is_refused() {
     client_register(&mut client, "bot").await;
     let mut client = DrainingClient::start(client);
 
-    saturate_upstream_queue(&mut client, 600).await;
+    saturate_upstream_queue(&mut client, &owner).await;
     client.write_line("PART #room\r\n").await;
 
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -2155,13 +2166,19 @@ async fn a_marker_set_by_one_session_reaches_the_operators_other_session() {
     // Retained history, carrying the upstream server-time the setter will name. The
     // marker resolves against the protocol timestamp, not the local receive time, which
     // is the whole point of preserving server-time exactly.
+    let recorded_before = owner.snapshot.borrow().history_recorded;
     owner
         .upstream()
         .write_all(b"@time=2024-01-01T00:00:00.000Z :alice!u@h PRIVMSG #room :first message\r\n")
         .await
         .expect("upstream writable");
-    owner.wait_for_upstream_events(1).await;
-    owner.settle().await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while owner.snapshot.borrow().history_recorded <= recorded_before {
+            owner.snapshot.changed().await.expect("owner alive");
+        }
+    })
+    .await
+    .expect("the marker target is durably recorded");
 
     // Both clients were just told their current marker, which is `*`: nothing has been
     // read yet. That initial value must not be mistaken for the update below.
