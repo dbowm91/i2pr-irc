@@ -890,6 +890,7 @@ impl<D: ByteStream + 'static> ClientWiring<D> {
                 nick: "*".to_owned(),
             });
         }
+        wiring.handle.set_negotiated(&runtime_capabilities);
         wiring.reader.negotiated = runtime_capabilities;
         let decoded = wiring.reader.decoder.push(&registration.unread);
         if decoded.len() > MAX_LINES_PER_READ || decoded.iter().any(Result::is_err) {
@@ -1932,6 +1933,7 @@ mod capability_tests {
         )
         .unwrap_or_else(|_| panic!("bounded checkpoint is accepted"));
         assert_eq!(wiring.negotiated(), &capabilities);
+        assert!(wiring.handle().capabilities().negotiated_tags());
         let registered = wiring
             .register(std::time::Duration::from_secs(1))
             .await
