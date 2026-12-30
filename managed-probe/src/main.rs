@@ -131,14 +131,30 @@ impl SamLines {
                     }
                     buffer.extend_from_slice(&frame.payload);
                 }
-                AppEvent::Control(HostToAppMessage::StreamClosed { .. }
-                    | HostToAppMessage::StreamReset { .. }) => {
-                    return Err("SAM stream ended before wire proof".into());
+                AppEvent::Control(HostToAppMessage::StreamClosed { .. }) => {
+                    return Err("SAM stream closed before wire proof".into());
+                }
+                AppEvent::Control(HostToAppMessage::StreamReset { .. }) => {
+                    return Err("SAM stream reset before wire proof".into());
                 }
                 AppEvent::Control(_) => {}
             }
         }
         Err("SAM event ceiling".into())
+    }
+}
+
+fn sam_status_code(line: &str) -> &'static str {
+    match line.split_whitespace().find_map(|field| field.strip_prefix("RESULT=")) {
+        Some("OK") => "OK",
+        Some("TIMEOUT") => "TIMEOUT",
+        Some("CANT_REACH_PEER") => "CANT_REACH_PEER",
+        Some("I2P_ERROR") => "I2P_ERROR",
+        Some("INVALID_ID") => "INVALID_ID",
+        Some("INVALID_KEY") => "INVALID_KEY",
+        Some("DUPLICATED_ID") => "DUPLICATED_ID",
+        Some("DUPLICATED_DEST") => "DUPLICATED_DEST",
+        _ => "OTHER",
     }
 }
 
@@ -193,11 +209,22 @@ async fn private_sam_irc(session: &mut ProbeSession, transcript: &Path) -> Resul
     note(transcript, "sam-wire-phase", serde_json::json!("connect"))?;
     let command = format!("STREAM CONNECT ID=irc-origin DESTINATION={destination} TO_PORT=6667\n");
     session.send(connect, command.as_bytes()).await?;
-    if !lines.line(session, connect).await?.starts_with("STREAM STATUS RESULT=OK") ||
-        !lines.line(session, accept).await?.starts_with("STREAM STATUS RESULT=OK") ||
-        !lines.line(session, accept).await?.starts_with("DESTINATION=")
-    {
-        return Err("private stream establishment refused".into());
+    note(transcript, "sam-wire-phase", serde_json::json!("connect-status"))?;
+    let connected = lines.line(session, connect).await?;
+    note(transcript, "sam-wire-status", serde_json::json!(sam_status_code(&connected)))?;
+    if !connected.starts_with("STREAM STATUS RESULT=OK") {
+        return Err("private connect refused".into());
+    }
+    note(transcript, "sam-wire-phase", serde_json::json!("accept-status"))?;
+    let accepted = lines.line(session, accept).await?;
+    note(transcript, "sam-wire-status", serde_json::json!(sam_status_code(&accepted)))?;
+    if !accepted.starts_with("STREAM STATUS RESULT=OK") {
+        return Err("private accept refused".into());
+    }
+    note(transcript, "sam-wire-phase", serde_json::json!("accept-destination"))?;
+    let remote = lines.line(session, accept).await?;
+    if !remote.starts_with("DESTINATION=") {
+        return Err("private accept destination absent".into());
     }
     note(transcript, "sam-wire-phase", serde_json::json!("send-ping"))?;
     session.send(connect, b"PING :private-irc-fixture\r\n").await?;
@@ -302,8 +329,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         note(&transcript, "capabilities", serde_json::json!(["Sam"]))?;
         if sam_wire_mode {
-            if private_sam_irc(&mut session, &transcript).await.is_err() {
-                note(&transcript, "sam-wire-failed", serde_json::json!({}))?;
+            if let Err(error) = private_sam_irc(&mut session, &transcript).await {
+                let reason = match error.to_string().as_str() {
+                    "SAM stream closed before wire proof" => "stream-closed",
+                    "SAM stream reset before wire proof" => "stream-reset",
+                    "SAM read-ahead limit" => "read-ahead-limit",
+                    "SAM event ceiling" => "event-ceiling",
+                    "private connect refused" => "connect-refused",
+                    "private accept refused" => "accept-refused",
+                    "private accept destination absent" => "accept-destination-absent",
+                    _ => "other",
+                };
+                note(&transcript, "sam-wire-failed", serde_json::json!({"reason":reason}))?;
                 return Err("private SAM wire qualification failed".into());
             }
             note(&transcript, "sam-irc-wire", serde_json::json!({"pong":true,"closed":4}))?;
