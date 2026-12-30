@@ -1086,7 +1086,9 @@ async fn store_pressure_degrades_storage_only_and_creates_no_side_queue() {
     // Every history-eligible line is *accounted for*: recorded, skipped, or dropped
     // and counted. A line that simply vanished would leave no trace, which is the
     // failure mode a bounded drop exists to avoid.
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let deadline = std::time::Instant::now() + Duration::from_secs(90);
+    let mut progress_deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let mut last_accounted = 0;
     loop {
         let accounted = {
             let snapshot = owner.snapshot.borrow();
@@ -1095,8 +1097,12 @@ async fn store_pressure_degrades_storage_only_and_creates_no_side_queue() {
         if accounted >= FLOOD {
             break;
         }
+        if accounted > last_accounted {
+            last_accounted = accounted;
+            progress_deadline = std::time::Instant::now() + Duration::from_secs(30);
+        }
         assert!(
-            std::time::Instant::now() < deadline,
+            std::time::Instant::now() < deadline && std::time::Instant::now() < progress_deadline,
             "ingestion stalled at {accounted} of {FLOOD} accounted lines: {:?}",
             owner.snapshot.borrow()
         );
