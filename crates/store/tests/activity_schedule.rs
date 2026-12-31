@@ -59,7 +59,7 @@ async fn schedules_are_independent_and_restart_stable_in_encrypted_store() {
         .await
         .unwrap();
     let mut renamed = network(1, "renamed");
-    renamed.display_name = "renamed network".into();
+    renamed.display_name = "renamed-network".into();
     handle.save_network(&renamed).await.unwrap();
     let before = first_policy.decision_at(first, WallTime(150)).unwrap();
     assert!(before.active);
