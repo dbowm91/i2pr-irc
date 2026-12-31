@@ -843,7 +843,10 @@ fn execute(connection: &mut Connection, request: Request) {
             buffer,
             to,
             reply,
-        } => answer!(reply, ops::advance_cursor_if_next(connection, client, buffer, to)),
+        } => answer!(
+            reply,
+            ops::advance_cursor_if_next(connection, client, buffer, to)
+        ),
         Request::GetReadMarker { buffer, reply } => {
             answer!(reply, ops::get_read_marker(connection, buffer))
         }

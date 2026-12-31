@@ -1267,7 +1267,10 @@ async fn conditional_live_cursor_commits_only_the_next_retained_event() {
     assert!(first.await.unwrap().unwrap());
     assert!(!duplicate.await.unwrap().unwrap());
     assert!(next.await.unwrap().unwrap());
-    assert_eq!(handle.get_cursor(client, buffer).await.unwrap(), Some(ids[2]));
+    assert_eq!(
+        handle.get_cursor(client, buffer).await.unwrap(),
+        Some(ids[2])
+    );
     assert_eq!(handle.get_cursor(client, other).await.unwrap(), None);
     assert_eq!(handle.get_cursor(second, buffer).await.unwrap(), None);
     assert!(
