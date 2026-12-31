@@ -184,6 +184,17 @@ async fn wait_for(
     }
 }
 
+/// Wait for the provider's recorded attempt, not merely a configured/live owner.
+async fn wait_for_provider_attempt(predicate: impl Fn() -> bool) {
+    tokio::time::timeout(CEILING, async {
+        while !predicate() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("no matching provider attempt was recorded within the ceiling");
+}
+
 // ------------------------------------------- scope is part of the provider contract
 
 /// A connect made on behalf of one Network is observable as that Network's.
@@ -247,6 +258,11 @@ async fn two_networks_sharing_one_provider_keep_distinct_scopes() {
         |snapshot| snapshot.networks.len() == 2,
         &log,
     )
+    .await;
+    wait_for_provider_attempt(|| {
+        let scopes = provider.inner.requested_scopes();
+        scopes.contains(&NetworkId(1)) && scopes.contains(&NetworkId(2))
+    })
     .await;
     let scopes = provider.inner.requested_scopes();
     for network in [NetworkId(1), NetworkId(2)] {
@@ -777,6 +793,14 @@ async fn a_raw_destination_reaches_the_provider_through_a_network_record() {
         |snapshot| snapshot.networks.len() == 1,
         &log,
     )
+    .await;
+    wait_for_provider_attempt(|| {
+        provider
+            .inner
+            .requested_endpoints()
+            .iter()
+            .any(|endpoint| endpoint.as_str() == destination)
+    })
     .await;
     assert!(
         provider
