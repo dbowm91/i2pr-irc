@@ -6,7 +6,10 @@ use crate::{
     error::{CommitState, StoreError, StoreErrorKind},
     model::*,
 };
-use i2pr_irc_core::{BufferId, Casemapping, ClientId, HistoryEventId, I2pEndpoint, NetworkId};
+use i2pr_irc_core::{
+    ActivitySchedule, ActivityWindow, BufferId, Casemapping, ClientId, HistoryEventId,
+    I2pEndpoint, MAX_ACTIVITY_WINDOWS, NetworkId,
+};
 use i2pr_irc_wire::IrcTimestamp;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
@@ -1643,6 +1646,147 @@ pub(crate) fn search(
         });
     }
     Ok(hits)
+}
+
+fn require_schedule_network(
+    connection: &Connection,
+    network: NetworkId,
+) -> Result<i64, StoreError> {
+    let id = to_sql_id(network.0)?;
+    let exists: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM networks WHERE network_id=?1)",
+            [id],
+            |row| row.get(0),
+        )
+        .map_err(|error| sql(error, CommitState::RolledBack))?;
+    if !exists {
+        return Err(StoreError::new(StoreErrorKind::InvalidRequest(
+            "unknown activity schedule network",
+        )));
+    }
+    Ok(id)
+}
+
+fn corrupt_activity_schedule() -> StoreError {
+    StoreError::new(StoreErrorKind::Corrupt("activity schedule"))
+}
+
+pub(crate) fn load_activity_schedule(
+    connection: &mut Connection,
+    network: NetworkId,
+) -> Result<Option<ActivitySchedule>, StoreError> {
+    let transaction = connection
+        .transaction()
+        .map_err(|error| sql(error, CommitState::RolledBack))?;
+    let id = require_schedule_network(&transaction, network)?;
+    let seed: Option<Option<Vec<u8>>> = transaction
+        .query_row(
+            "SELECT CASE WHEN length(seed)=32 THEN seed ELSE NULL END
+             FROM network_activity_schedules WHERE network_id=?1",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| sql(error, CommitState::RolledBack))?;
+    let mut windows = Vec::new();
+    {
+        let mut statement = transaction
+            .prepare(
+                "SELECT position, start_second, duration_seconds,
+                        start_jitter_seconds, end_jitter_seconds
+                 FROM network_activity_windows WHERE network_id=?1
+                 ORDER BY position LIMIT ?2",
+            )
+            .map_err(|error| sql(error, CommitState::RolledBack))?;
+        let rows = statement
+            .query_map(params![id, (MAX_ACTIVITY_WINDOWS + 1) as i64], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, u32>(1)?,
+                    row.get::<_, u32>(2)?,
+                    row.get::<_, u32>(3)?,
+                    row.get::<_, u32>(4)?,
+                ))
+            })
+            .map_err(|error| sql(error, CommitState::RolledBack))?;
+        for row in rows {
+            let (position, start, duration, start_jitter, end_jitter) =
+                row.map_err(|_| corrupt_activity_schedule())?;
+            if windows.len() >= MAX_ACTIVITY_WINDOWS || position != windows.len() as i64 {
+                return Err(corrupt_activity_schedule());
+            }
+            windows.push(
+                ActivityWindow::new(start, duration, start_jitter, end_jitter)
+                    .map_err(|_| corrupt_activity_schedule())?,
+            );
+        }
+    }
+    let result = match seed {
+        None if windows.is_empty() => None,
+        Some(Some(seed)) => Some(
+            ActivitySchedule::new(
+                seed.try_into().map_err(|_| corrupt_activity_schedule())?,
+                windows,
+            )
+            .map_err(|_| corrupt_activity_schedule())?,
+        ),
+        _ => return Err(corrupt_activity_schedule()),
+    };
+    transaction
+        .commit()
+        .map_err(|error| sql(error, CommitState::RolledBack))?;
+    Ok(result)
+}
+
+pub(crate) fn save_activity_schedule(
+    connection: &mut Connection,
+    network: NetworkId,
+    schedule: Option<&ActivitySchedule>,
+) -> Result<(), StoreError> {
+    let transaction = connection
+        .transaction()
+        .map_err(|error| sql(error, CommitState::RolledBack))?;
+    let id = require_schedule_network(&transaction, network)?;
+    transaction
+        .execute("DELETE FROM network_activity_windows WHERE network_id=?1", [id])
+        .map_err(|error| sql(error, CommitState::RolledBack))?;
+    transaction
+        .execute(
+            "DELETE FROM network_activity_schedules WHERE network_id=?1",
+            [id],
+        )
+        .map_err(|error| sql(error, CommitState::RolledBack))?;
+    if let Some(schedule) = schedule {
+        transaction
+            .execute(
+                "INSERT INTO network_activity_schedules (network_id, seed) VALUES (?1, ?2)",
+                params![id, schedule.seed().as_slice()],
+            )
+            .map_err(|error| sql(error, CommitState::RolledBack))?;
+        for (position, window) in schedule.windows().iter().enumerate() {
+            transaction
+                .execute(
+                    "INSERT INTO network_activity_windows
+                        (network_id, position, start_second, duration_seconds,
+                         start_jitter_seconds, end_jitter_seconds)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        id,
+                        position as i64,
+                        window.start(),
+                        window.duration(),
+                        window.start_jitter(),
+                        window.end_jitter()
+                    ],
+                )
+                .map_err(|error| sql(error, CommitState::RolledBack))?;
+        }
+    }
+    transaction
+        .commit()
+        .map_err(|error| sql(error, CommitState::Unknown))?;
+    Ok(())
 }
 
 /// Reads one Network's stored registration actions, in replay order.
