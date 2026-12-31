@@ -26,11 +26,7 @@ fn record(network: u64, nick: &str) -> NetworkRecord {
 }
 
 fn policy(start: u32) -> ActivitySchedule {
-    ActivitySchedule::new(
-        [7; 32],
-        vec![ActivityWindow::new(start, 10, 0, 0).unwrap()],
-    )
-    .unwrap()
+    ActivitySchedule::new([7; 32], vec![ActivityWindow::new(start, 10, 0, 0).unwrap()]).unwrap()
 }
 
 async fn wait_for_scope(provider: &FakeI2pStreamProvider, network: NetworkId) {
@@ -53,6 +49,9 @@ async fn wait_for_hold(control: &RuntimeControlHandle, network: NetworkId, reaso
                 assert_eq!(status.phase.as_deref(), Some("idle"));
                 assert_eq!(status.generation, None);
                 assert_eq!(status.sessions_attached, 0);
+                assert_eq!(status.sessions_active, 0);
+                assert_eq!(status.channels_visible, 0);
+                assert_eq!(status.channels_detached, 0);
                 assert_eq!(status.next_retry_delay, None);
                 break;
             }

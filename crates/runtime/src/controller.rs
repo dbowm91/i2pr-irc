@@ -896,8 +896,7 @@ impl<P: I2pStreamProvider + Send + Sync + 'static> RuntimeController<P> {
             owner
                 .with_control(self.handle.clone())
                 .with_activity_clock(self.activity_clock.clone())
-        })
-        {
+        }) {
             Ok(owner) => owner,
             // Registration with process-wide accounting failed. The Network stays durable
             // and is reported as not live; it is never silently forgotten.

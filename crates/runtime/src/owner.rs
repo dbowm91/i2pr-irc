@@ -35,8 +35,7 @@ use crate::{
     state::{LineOutcome, NetworkState},
 };
 use i2pr_irc_core::{
-    ByteStream, ClientId, ConnectionGeneration, I2pStreamProvider, NetworkId, SessionId,
-    WallClock,
+    ByteStream, ClientId, ConnectionGeneration, I2pStreamProvider, NetworkId, SessionId, WallClock,
 };
 use i2pr_irc_store::{
     BufferId, BufferKind, CommitState, HistoryEventId, NetworkRecord, StoreError, StoreHandle,
@@ -1277,9 +1276,26 @@ impl<P: I2pStreamProvider> NetworkOwner<P> {
             self.snapshot.send_modify(|snapshot| {
                 snapshot.phase = Some(Phase::Idle);
                 snapshot.generation = None;
+                snapshot.nick = None;
+                snapshot.fallback_active = false;
+                snapshot.reclaim_suspended = false;
+                snapshot.reclaim_cooldown_ms = 0;
                 snapshot.attached_sessions = 0;
+                snapshot.active_sessions = 0;
                 snapshot.next_retry_delay = None;
+                snapshot.away = None;
+                snapshot.away_origin = None;
+                snapshot.channels.clear();
+                snapshot.detached_channels.clear();
+                snapshot.pending_joins.clear();
+                snapshot.rejected_joins.clear();
                 snapshot.advertisement.clear();
+                snapshot.upstream_capabilities.clear();
+                snapshot.upstream_normal_queue_depth = 0;
+                snapshot.upstream_control_queue_depth = 0;
+                snapshot.desired_reconcile_pending = 0;
+                snapshot.response_routes = 0;
+                snapshot.open_batches = 0;
                 snapshot.last_error = Some(crate::error_class(&Err(admission.refusal())));
             });
             let poll = tokio::time::sleep(ACTIVITY_RECHECK_INTERVAL);
@@ -1383,6 +1399,7 @@ impl<P: I2pStreamProvider> NetworkOwner<P> {
             }
             self.set_phase(Phase::Connecting, Some(ConnectionGeneration(generation)));
             let connection = tokio::select! {
+                biased;
                 _ = stopped(&mut stop) => {
                     self.set_phase(Phase::Stopped, Some(ConnectionGeneration(generation)));
                     return Ok(());
