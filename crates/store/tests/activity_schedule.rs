@@ -69,7 +69,6 @@ async fn schedules_are_independent_and_restart_stable_in_encrypted_store() {
             .unwrap()
             .active
     );
-    drop(handle);
     store.shutdown().unwrap();
 
     let store = encrypted(&path);
@@ -90,7 +89,6 @@ async fn schedules_are_independent_and_restart_stable_in_encrypted_store() {
     handle.remove_network(second).await.unwrap();
     handle.save_network(&network(2, "new-beta")).await.unwrap();
     assert_eq!(handle.load_activity_schedule(second).await.unwrap(), None);
-    drop(handle);
     store.shutdown().unwrap();
 }
 
@@ -122,7 +120,6 @@ async fn replacement_is_atomic_and_unknown_network_is_not_disabled() {
     );
     handle.save_network(&network(1, "alpha")).await.unwrap();
     handle.save_activity_schedule(id, Some(&old)).await.unwrap();
-    drop(handle);
     store.shutdown().unwrap();
 
     testing::execute(
@@ -138,7 +135,6 @@ async fn replacement_is_atomic_and_unknown_network_is_not_disabled() {
         .unwrap_err();
     assert_eq!(failure.commit_state(), CommitState::RolledBack);
     assert_eq!(handle.load_activity_schedule(id).await.unwrap(), Some(old));
-    drop(handle);
     store.shutdown().unwrap();
 
     testing::execute(&path, "DROP TRIGGER reject_activity;");
@@ -155,7 +151,6 @@ async fn replacement_is_atomic_and_unknown_network_is_not_disabled() {
         testing::count(&path, "SELECT count(*) FROM network_activity_windows"),
         0
     );
-    drop(handle);
     store.shutdown().unwrap();
 }
 
@@ -171,7 +166,6 @@ async fn malformed_policy_rows_fail_closed_instead_of_becoming_always_on() {
         .save_activity_schedule(id, Some(&policy(7, 0)))
         .await
         .unwrap();
-    drop(handle);
     store.shutdown().unwrap();
 
     testing::execute(
@@ -187,7 +181,6 @@ async fn malformed_policy_rows_fail_closed_instead_of_becoming_always_on() {
         handle.load_activity_schedule(id).await.unwrap_err().kind(),
         &StoreErrorKind::Corrupt("activity schedule")
     );
-    drop(handle);
     store.shutdown().unwrap();
 
     testing::execute(&path, "DELETE FROM network_activity_windows;");
@@ -197,6 +190,5 @@ async fn malformed_policy_rows_fail_closed_instead_of_becoming_always_on() {
         handle.load_activity_schedule(id).await.unwrap_err().kind(),
         &StoreErrorKind::Corrupt("activity schedule")
     );
-    drop(handle);
     store.shutdown().unwrap();
 }
