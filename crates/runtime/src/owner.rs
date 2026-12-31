@@ -1146,6 +1146,14 @@ impl<P: I2pStreamProvider> NetworkOwner<P> {
             let new_generation = generation.is_some() && generation != state.generation;
             state.phase = Some(phase);
             state.generation = generation;
+            if phase == Phase::Connecting
+                && matches!(
+                    state.last_error,
+                    Some("activity-paused" | "activity-unavailable")
+                )
+            {
+                state.last_error = None;
+            }
             if new_generation {
                 state.fallback_active = false;
                 state.reclaim_suspended = false;
