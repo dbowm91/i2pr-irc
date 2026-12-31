@@ -1103,6 +1103,54 @@ async fn history_replay_carries_a_time_only_for_a_session_that_asked() {
 }
 
 #[tokio::test]
+async fn automatic_backlog_respects_each_legacy_clients_tag_surface() {
+    let mut runtime = Runtime::start().await;
+    let peer = runtime
+        .bring_online(
+            1,
+            &["#room"],
+            "message-tags server-time batch labeled-response",
+        )
+        .await;
+    runtime.upstreams[peer]
+        .write_all(b"@time=2026-01-01T00:00:00.000Z;+custom=kept :alice!u@h PRIVMSG #room :legacy replay body\r\n")
+        .await
+        .expect("upstream writes while no client is attached");
+    wait_for_retained_message(&runtime, b"legacy replay body").await;
+
+    for (index, capabilities, wants_tags, wants_time) in [
+        (1, "", false, false),
+        (2, "message-tags", true, false),
+        (3, "message-tags server-time", true, true),
+    ] {
+        let mut client = register_as(
+            &runtime,
+            NetworkId(1),
+            SessionId(index),
+            capabilities,
+            ClientId(100 + index),
+        )
+        .await;
+        client.until("legacy replay body\r\n").await;
+        let replay = client.since(0);
+        let line = replay
+            .lines()
+            .find(|line| line.ends_with("PRIVMSG #room :legacy replay body"))
+            .expect("retained line arrived automatically");
+        assert_eq!(line.contains("+custom=kept"), wants_tags, "{line}");
+        assert_eq!(
+            line.contains("time=2026-01-01T00:00:00.000Z"),
+            wants_time,
+            "{line}"
+        );
+        if !wants_tags {
+            assert!(line.starts_with(":alice!u@h "), "{line}");
+        }
+    }
+    runtime.stop().await;
+}
+
+#[tokio::test]
 async fn a_refusal_is_a_numeric_until_the_session_negotiates_standard_replies() {
     let mut runtime = Runtime::start().await;
     runtime

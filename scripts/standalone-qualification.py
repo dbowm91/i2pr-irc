@@ -34,7 +34,13 @@ class Bridge(socketserver.ThreadingTCPServer):
         self.sessions = set()
         self.registrations = 0
         self.lines = []
+        self.scope_registrations = []
+        self.routed_lines = []
         self.errors = []
+
+    def identity_snapshot(self):
+        with self.lock:
+            return list(self.scope_registrations), list(self.routed_lines)
 
     def snapshot(self):
         with self.lock:
@@ -80,6 +86,8 @@ class Peer(socketserver.StreamRequestHandler):
                 while line := receive():
                     with self.server.lock:
                         self.server.lines.append(line)
+                        if registered:
+                            self.server.routed_lines.append((fields[b"ID"], nick, line))
                     if line.startswith(b"CAP LS"):
                         send(b":srv CAP * LS :")
                     elif line == b"CAP END":
@@ -95,6 +103,7 @@ class Peer(socketserver.StreamRequestHandler):
                         registered = True
                         with self.server.lock:
                             self.server.registrations += 1
+                            self.server.scope_registrations.append((fields[b"ID"], nick))
             else:
                 raise AssertionError("unexpected SAM command")
         except (BrokenPipeError, ConnectionResetError):
@@ -161,9 +170,10 @@ def until(stream, needle):
     return bytes(data)
 
 
-def authenticate(stream, token, profile, nick):
+def authenticate(stream, token, profile, nick, network=None):
+    bind = b"BOUNCER BIND " + str(network).encode() + b"\r\n" if network is not None else b""
     stream.sendall(b"CAP LS 302\r\nCAP REQ :soju.im/bouncer-networks\r\n"
-                   + b"PASS " + profile + b":" + token + b"\r\nNICK " + nick
+                   + b"PASS " + profile + b":" + token + b"\r\n" + bind + b"NICK " + nick
                    + b"\r\nUSER client 0 * :fixture\r\nCAP END\r\n")
     until(stream, b"001 " + nick)
 
@@ -195,16 +205,34 @@ def main(binary):
                     network = re.search(rb"Added network (\d+)", until(client, b"Added network "))
                     assert network, "network creation failed"
                     network_id = network.group(1).decode()
-                    wait_for(lambda: bridge.snapshot()[0] >= 1, "first SAM/IRC registration failed")
+                    client.sendall(b"BOUNCER ADDNETWORK name=fixture-two host=fixture.i2p nickname=other\r\n")
+                    second = re.search(rb"Added network (\d+)", until(client, b"Added network "))
+                    assert second and second.group(1) != network.group(1), "second identity creation failed"
+                    second_id = second.group(1).decode()
+                wait_for(lambda: bridge.snapshot()[0] >= 2, "two SAM/IRC registrations failed")
+                scopes, _ = bridge.identity_snapshot()
+                assert len(scopes) == 2 and {nick for _, nick in scopes} == {b"bot", b"other"}
+                assert len({scope for scope, _ in scopes}) == 2, "same-server identities shared a SAM session"
+                with connect(port, proc) as left, connect(port, proc) as right:
+                    authenticate(left, token, b"laptop", b"bot", network_id)
+                    authenticate(right, token, b"laptop", b"other", second_id)
+                    left.sendall(b"PRIVMSG peer :identity-one\r\n")
+                    right.sendall(b"PRIVMSG peer :identity-two\r\n")
+                    wait_for(lambda: sum(line in [b"PRIVMSG peer :identity-one", b"PRIVMSG peer :identity-two"]
+                                         for _, _, line in bridge.identity_snapshot()[1]) == 2,
+                             "two identity messages missing")
+                    _, messages = bridge.identity_snapshot()
+                    assert [(scope, nick) for scope, nick, line in messages if line == b"PRIVMSG peer :identity-one"] == [(scope, nick) for scope, nick in scopes if nick == b"bot"]
+                    assert [(scope, nick) for scope, nick, line in messages if line == b"PRIVMSG peer :identity-two"] == [(scope, nick) for scope, nick in scopes if nick == b"other"]
             config.write_text(settings + f"default_network={network_id}\n")
             with daemon(binary, config) as proc:
-                wait_for(lambda: bridge.snapshot()[0] >= 2, "durable network did not restore")
+                wait_for(lambda: bridge.snapshot()[0] >= 4, "durable networks did not restore")
                 with connect(port, proc) as client:
                     authenticate(client, token, b"laptop", b"bot")
                     client.sendall(MARKER + b"\r\n")
                     wait_for(lambda: MARKER in bridge.snapshot()[1], "upstream message missing")
             with daemon(binary, config) as proc:
-                wait_for(lambda: bridge.snapshot()[0] >= 3, "network did not restore after restart")
+                wait_for(lambda: bridge.snapshot()[0] >= 6, "networks did not restore after restart")
                 with connect(port, proc) as client:
                     authenticate(client, token, b"phone", b"bot")
                     client.sendall(b"PRIVMSG peer :second-message\r\n")
@@ -215,7 +243,7 @@ def main(binary):
             assert not errors, f"fixture protocol errors: {errors}"
             assert lines.count(MARKER) == 1, "non-idempotent chat replayed"
             assert all(token not in line for line in lines), "local credential reached upstream"
-            print("PASS: encrypted init, local auth/refusal, SAM/IRC exchange, durable restart, no replay, scope cleanup")
+            print("PASS: encrypted init, local auth/refusal, SAM/IRC exchange, same-server distinct nick/SAM routing, durable restart, no replay, scope cleanup")
         finally:
             bridge.shutdown()
             thread.join(timeout=5)

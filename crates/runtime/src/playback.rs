@@ -91,7 +91,7 @@ pub(crate) async fn deliver_events(
         ..PlaybackOutcome::default()
     };
     for event in events {
-        let line = match replay_frame(&event) {
+        let line = match replay_frame(&event, handle.capabilities()) {
             Ok(line) => line,
             // A retained payload that no longer fits the wire limit is skipped rather
             // than truncated into a different message.
@@ -136,7 +136,10 @@ pub(crate) async fn deliver_events(
 /// payload plus CRLF. Anything longer than the wire ceiling is refused rather than
 /// truncated, because a truncated replay would be a different message than the one
 /// that was retained.
-fn replay_frame(event: &HistoryEvent) -> Result<String, crate::RuntimeError> {
+fn replay_frame(
+    event: &HistoryEvent,
+    capabilities: SessionCapabilities,
+) -> Result<String, crate::RuntimeError> {
     let text = std::str::from_utf8(&event.payload).map_err(|_| crate::RuntimeError::Protocol)?;
     // A retained payload is protocol content with no terminator at all. Stripping
     // trailing newlines here would *repair* a payload that should never exist, so a
@@ -148,7 +151,19 @@ fn replay_frame(event: &HistoryEvent) -> Result<String, crate::RuntimeError> {
     if line.len() > i2pr_irc_wire::MAX_TAGGED_LINE_BYTES {
         return Err(crate::RuntimeError::QueueOverloaded);
     }
-    Ok(line)
+    let mut message = i2pr_irc_wire::Message::parse(line.as_bytes())
+        .map_err(|_| crate::RuntimeError::Protocol)?;
+    message.tags.retain(|key, _| match key.as_slice() {
+        b"label" | b"batch" => false,
+        b"time" => capabilities.server_time,
+        b"account" => capabilities.account_tag,
+        _ => capabilities.message_tags,
+    });
+    // Never replay generation-local routing labels or refer to a closed batch.
+    let encoded = message
+        .encode()
+        .map_err(|_| crate::RuntimeError::Protocol)?;
+    String::from_utf8(encoded).map_err(|_| crate::RuntimeError::Protocol)
 }
 
 enum AckOutcome {
@@ -207,7 +222,11 @@ mod tests {
 
     #[test]
     fn a_retained_event_replays_as_one_framed_line() {
-        let line = replay_frame(&event(":a!b@c PRIVMSG #room :hi")).expect("replays");
+        let line = replay_frame(
+            &event(":a!b@c PRIVMSG #room :hi"),
+            SessionCapabilities::default(),
+        )
+        .expect("replays");
         assert_eq!(line, ":a!b@c PRIVMSG #room :hi\r\n");
         assert_eq!(line.matches('\n').count(), 1);
     }
@@ -216,18 +235,62 @@ mod tests {
     fn a_payload_carrying_its_own_newline_is_never_split_into_two_frames() {
         // This is exactly what the store's framing rejection prevents upstream; the
         // replay side refuses it too rather than emitting a second line.
-        assert!(replay_frame(&event("PRIVMSG #room :one\nPRIVMSG #room :two")).is_err());
-        assert!(replay_frame(&event("PRIVMSG #room :\r")).is_err());
+        assert!(
+            replay_frame(
+                &event("PRIVMSG #room :one\nPRIVMSG #room :two"),
+                SessionCapabilities::default()
+            )
+            .is_err()
+        );
+        assert!(replay_frame(&event("PRIVMSG #room :\r"), SessionCapabilities::default()).is_err());
     }
 
     #[test]
     fn an_unencodable_or_oversized_payload_is_skipped_rather_than_truncated() {
         // A payload that is not valid UTF-8 cannot be re-framed safely, so it is
         // refused rather than written through as lossy bytes.
-        assert!(replay_frame(&event_bytes(&[0xff, 0xfe, b'x'])).is_err());
+        assert!(
+            replay_frame(
+                &event_bytes(&[0xff, 0xfe, b'x']),
+                SessionCapabilities::default()
+            )
+            .is_err()
+        );
         let oversized = vec![b'x'; i2pr_irc_wire::MAX_TAGGED_LINE_BYTES + 1];
-        assert!(replay_frame(&event_bytes(&oversized)).is_err());
-        assert!(replay_frame(&event_bytes(b"")).is_err());
+        assert!(replay_frame(&event_bytes(&oversized), SessionCapabilities::default()).is_err());
+        assert!(replay_frame(&event_bytes(b""), SessionCapabilities::default()).is_err());
+    }
+
+    #[test]
+    fn retained_tags_are_filtered_by_session_and_never_reuse_routing_metadata() {
+        let history = event(
+            "@account=alice;batch=old;label=old;+custom=kept;time=2026-01-01T00:00:00.000Z :a!b@c PRIVMSG #room :hi",
+        );
+        let bare = replay_frame(&history, SessionCapabilities::default()).expect("bare");
+        assert_eq!(bare, ":a!b@c PRIVMSG #room :hi\r\n");
+
+        let tags = SessionCapabilities {
+            message_tags: true,
+            ..SessionCapabilities::default()
+        };
+        let generic = replay_frame(&history, tags).expect("tagged");
+        let generic = i2pr_irc_wire::Message::parse(generic.as_bytes()).expect("parses");
+        assert!(generic.tags.contains_key(b"+custom".as_slice()));
+        for key in [b"account".as_slice(), b"time", b"label", b"batch"] {
+            assert!(!generic.tags.contains_key(key));
+        }
+
+        let rich = SessionCapabilities {
+            server_time: true,
+            account_tag: true,
+            ..tags
+        };
+        let rich = replay_frame(&history, rich).expect("rich");
+        let rich = i2pr_irc_wire::Message::parse(rich.as_bytes()).expect("parses");
+        assert!(rich.tags.contains_key(b"account".as_slice()));
+        assert!(rich.tags.contains_key(b"time".as_slice()));
+        assert!(!rich.tags.contains_key(b"label".as_slice()));
+        assert!(!rich.tags.contains_key(b"batch".as_slice()));
     }
 
     #[test]
