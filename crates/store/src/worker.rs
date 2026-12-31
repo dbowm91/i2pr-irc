@@ -10,7 +10,7 @@ use crate::{
     model::*,
     ops, schema,
 };
-use i2pr_irc_core::{BufferId, ClientId, HistoryEventId, NetworkId};
+use i2pr_irc_core::{ActivitySchedule, BufferId, ClientId, HistoryEventId, NetworkId};
 use i2pr_irc_wire::IrcTimestamp;
 use rusqlite::Connection;
 use std::{
@@ -107,6 +107,15 @@ enum Request {
         network: NetworkId,
         channel: String,
         reply: Reply<Result<bool, StoreError>>,
+    },
+    LoadActivitySchedule {
+        network: NetworkId,
+        reply: Reply<Result<Option<ActivitySchedule>, StoreError>>,
+    },
+    SaveActivitySchedule {
+        network: NetworkId,
+        schedule: Option<ActivitySchedule>,
+        reply: Reply<Result<(), StoreError>>,
     },
     /// One Network's stored registration actions, in replay order.
     LoadRegistrationActions {
@@ -274,6 +283,29 @@ impl StoreHandle {
         self.submit(|reply| Request::RemoveNetwork { network, reply })
             .await
     }
+    /// Returns None only for a known Network without an enabled policy.
+    pub async fn load_activity_schedule(
+        &self,
+        network: NetworkId,
+    ) -> Result<Option<ActivitySchedule>, StoreError> {
+        self.submit(|reply| Request::LoadActivitySchedule { network, reply })
+            .await
+    }
+
+    /// Replaces the whole policy atomically; None disables it.
+    pub async fn save_activity_schedule(
+        &self,
+        network: NetworkId,
+        schedule: Option<&ActivitySchedule>,
+    ) -> Result<(), StoreError> {
+        self.submit(|reply| Request::SaveActivitySchedule {
+            network,
+            schedule: schedule.cloned(),
+            reply,
+        })
+        .await
+    }
+
     /// Reads one Network's stored registration actions, in replay order.
     ///
     /// Bounded by the store's own ceiling, so a caller replaying them cannot be handed a
@@ -777,6 +809,17 @@ fn execute(connection: &mut Connection, request: Request) {
         } => answer!(
             reply,
             ops::remove_desired_channel(connection, network, &channel)
+        ),
+        Request::LoadActivitySchedule { network, reply } => {
+            answer!(reply, ops::load_activity_schedule(connection, network))
+        }
+        Request::SaveActivitySchedule {
+            network,
+            schedule,
+            reply,
+        } => answer!(
+            reply,
+            ops::save_activity_schedule(connection, network, schedule.as_ref())
         ),
         Request::LoadRegistrationActions { network, reply } => {
             answer!(reply, ops::load_registration_actions(connection, network))

@@ -47,7 +47,9 @@ pub use model::{
 };
 // The durable identities below are re-exported so a caller needs one import for the
 // whole storage vocabulary and cannot accidentally mix them up with runtime types.
-pub use i2pr_irc_core::{BufferId, ClientId, HistoryEventId, NetworkId};
+pub use i2pr_irc_core::{
+    ActivitySchedule, ActivityWindow, BufferId, ClientId, HistoryEventId, NetworkId,
+};
 // The single definition of "when in history this event sits". Re-exported because the
 // runtime renders a `time=` tag from the same rule and must not carry its own copy.
 pub use migration::export_encrypted_copy;

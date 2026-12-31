@@ -22,10 +22,7 @@ use std::{
 
 /// Every table the schema contains, in SQLite's name order.
 ///
-/// The table *set* has been identical across every schema version so far; only the
-/// representation of `history_events.server_time` and `networks.display_name` changed,
-/// and only `desired_channels` gained a column.
-pub const EXPECTED_TABLES: [&str; 10] = [
+pub const EXPECTED_TABLES: [&str; 12] = [
     "buffers",
     "client_cursors",
     "clients",
@@ -35,6 +32,8 @@ pub const EXPECTED_TABLES: [&str; 10] = [
     // excluded by `table_names`, so listing them here would tie the promised schema to a
     // SQLite build detail.
     "history_search",
+    "network_activity_schedules",
+    "network_activity_windows",
     "network_secrets",
     "networks",
     "read_markers",
@@ -204,6 +203,31 @@ pub fn create_v7_database(path: &Path) -> Connection {
         .expect("application_id is writable");
     connection
         .pragma_update(None, "user_version", 7)
+        .expect("user_version is writable");
+    connection
+}
+
+/// Creates a schema 8 fixture with retained history and a registration phase.
+pub fn create_v8_database(path: &Path) -> Connection {
+    let mut connection = Connection::open(path).expect("database file is creatable");
+    connection
+        .execute_batch(&schema::schema_v8())
+        .expect("schema 8 applies");
+    seed_history_for_backfill(&connection);
+    schema::seed_schema_v6(&mut connection);
+    connection
+        .execute(
+            "INSERT INTO registration_actions
+                (network_id, position, kind, target, payload, phase)
+             VALUES (1, 0, 'message', 'NickServ', 'IDENTIFY synthetic-secret', 'pre-join')",
+            [],
+        )
+        .expect("schema 8 action fixture is insertable");
+    connection
+        .pragma_update(None, "application_id", crate::APPLICATION_ID)
+        .expect("application_id is writable");
+    connection
+        .pragma_update(None, "user_version", 8)
         .expect("user_version is writable");
     connection
 }

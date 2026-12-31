@@ -1,4 +1,4 @@
-//! Schema versions 1 through 8 and their transactional migration harness.
+//! Schema versions 1 through 9 and their transactional migration harness.
 //!
 //! The schema is written in SQL rather than as a serialized Rust value graph: draft
 //! IRCv3 syntax and internal Rust representation must both be free to change without
@@ -19,8 +19,8 @@ use rusqlite::Connection;
 /// indexes history reference lookup needs; see [`HISTORY_SEARCH_V6`],
 /// [`HISTORY_REFERENCE_INDEXES_V6`], and [`migrate_5_to_6`]. Version 7 adds the bounded
 /// registration-action table; version 8 adds action phases and migrates prior rows to
-/// `post-join`.
-pub const SCHEMA_VERSION: i64 = 8;
+/// `post-join`. Version 9 adds optional per-Network activity schedules.
+pub const SCHEMA_VERSION: i64 = 9;
 /// Oldest schema version this build can migrate forward from.
 pub const MIN_SUPPORTED_SCHEMA_VERSION: i64 = 1;
 /// Application identity stored in SQLite's `application_id` header. A database
@@ -405,9 +405,14 @@ pub(crate) fn schema_v7() -> String {
     format!("{}{}", schema_v6(), REGISTRATION_ACTIONS_V7)
 }
 
-/// The current schema, created directly when no database exists yet.
+/// Schema 8, retained for migration fixtures.
 pub(crate) fn schema_v8() -> String {
     format!("{}{}", schema_v7(), REGISTRATION_ACTIONS_V8)
+}
+
+/// The current schema, created directly when no database exists yet.
+pub(crate) fn schema_v9() -> String {
+    format!("{}{}", schema_v8(), ACTIVITY_SCHEDULES_V9)
 }
 
 /// Fills in the derived state migration 6 added, for a schema 6 fixture.
@@ -598,7 +603,7 @@ pub(crate) fn open_and_migrate(
                 .map_err(|_| StoreError::new(StoreErrorKind::Open))?;
             verify_search_support(&transaction)?;
             transaction
-                .execute_batch(&schema_v8())
+                .execute_batch(&schema_v9())
                 .map_err(|_| StoreError::new(StoreErrorKind::Open))?;
             transaction
                 .pragma_update(None, "application_id", APPLICATION_ID)
@@ -678,6 +683,8 @@ const REQUIRED_TABLES: &[&str] = &[
     // payloads that may be service credentials, so its absence must be an open failure
     // rather than a per-request one.
     "registration_actions",
+    "network_activity_schedules",
+    "network_activity_windows",
 ];
 
 /// Indexes this build promises, beyond the presence of their table.
@@ -740,6 +747,14 @@ const REQUIRED_COLUMNS: &[(&str, &str)] = &[
     // sends no `server-time` resolves against an empty index.
     ("history_events", "effective_time"),
     ("registration_actions", "phase"),
+    ("network_activity_schedules", "network_id"),
+    ("network_activity_schedules", "seed"),
+    ("network_activity_windows", "network_id"),
+    ("network_activity_windows", "position"),
+    ("network_activity_windows", "start_second"),
+    ("network_activity_windows", "duration_seconds"),
+    ("network_activity_windows", "start_jitter_seconds"),
+    ("network_activity_windows", "end_jitter_seconds"),
 ];
 
 /// Confirms every promised column is present on its table.
@@ -779,6 +794,7 @@ fn migrate_forward(transaction: &rusqlite::Transaction<'_>, from: i64) -> Result
             5 => migrate_5_to_6(transaction)?,
             6 => migrate_6_to_7(transaction)?,
             7 => migrate_7_to_8(transaction)?,
+            8 => migrate_8_to_9(transaction)?,
             _ => return Err(StoreError::new(StoreErrorKind::SchemaTooNew)),
         }
         version += 1;
@@ -1025,6 +1041,33 @@ ALTER TABLE registration_actions
 
 fn migrate_7_to_8(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
     tx.execute_batch(REGISTRATION_ACTIONS_V8)
+        .map_err(|_| StoreError::new(StoreErrorKind::Open))?;
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+        .map_err(|_| StoreError::new(StoreErrorKind::Open))?;
+    Ok(())
+}
+
+const ACTIVITY_SCHEDULES_V9: &str = r#"
+CREATE TABLE network_activity_schedules (
+    network_id INTEGER PRIMARY KEY
+               REFERENCES networks(network_id) ON DELETE CASCADE,
+    seed       BLOB NOT NULL CHECK (length(seed) = 32)
+) STRICT;
+CREATE TABLE network_activity_windows (
+    network_id           INTEGER NOT NULL
+                         REFERENCES network_activity_schedules(network_id) ON DELETE CASCADE,
+    position             INTEGER NOT NULL CHECK (position BETWEEN 0 AND 31),
+    start_second         INTEGER NOT NULL CHECK (start_second BETWEEN 0 AND 604799),
+    duration_seconds     INTEGER NOT NULL CHECK (duration_seconds BETWEEN 1 AND 604800),
+    start_jitter_seconds INTEGER NOT NULL CHECK (start_jitter_seconds BETWEEN 0 AND 21600),
+    end_jitter_seconds   INTEGER NOT NULL CHECK (end_jitter_seconds BETWEEN 0 AND 21600),
+    CHECK (start_jitter_seconds + end_jitter_seconds < duration_seconds),
+    PRIMARY KEY (network_id, position)
+) STRICT;
+"#;
+
+fn migrate_8_to_9(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
+    tx.execute_batch(ACTIVITY_SCHEDULES_V9)
         .map_err(|_| StoreError::new(StoreErrorKind::Open))?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(|_| StoreError::new(StoreErrorKind::Open))?;

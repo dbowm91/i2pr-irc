@@ -1,4 +1,9 @@
 //! Domain identities and explicit stream/time capability contracts.
+mod activity;
+pub use activity::{
+    ACTIVITY_WEEK_SECONDS, ActivityDecision, ActivitySchedule, ActivityScheduleError,
+    ActivityWindow, MAX_ACTIVITY_JITTER_SECONDS, MAX_ACTIVITY_WINDOWS,
+};
 use async_trait::async_trait;
 use std::{
     fmt,

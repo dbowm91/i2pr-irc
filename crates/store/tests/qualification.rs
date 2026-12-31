@@ -2644,36 +2644,15 @@ async fn registration_actions_survive_a_restart_in_the_order_they_were_written()
 async fn schema_seven_actions_migrate_to_post_join() {
     let dir = testing::temp_dir("actions-phase-migration");
     let path = dir.db("actions.sqlite3");
-    let store = store_at(&path);
-    store
-        .handle()
-        .save_network(&record(1, &[]))
-        .await
-        .expect("network saves");
-    store
-        .handle()
-        .save_registration_actions(
-            NetworkId(1),
-            &[stored_action(
-                RegistrationActionKind::Message,
-                "NickServ",
-                "IDENTIFY synthetic-secret",
-            )],
-        )
-        .await
-        .expect("legacy action saves");
-    store.shutdown().expect("store shuts down");
-
-    // Turn the v8 fixture into the actual v7 table shape. This models a shipped v7
-    // database whose action rows have no phase column, rather than merely changing its
-    // header while leaving a v8 table behind.
-    let old = testing::raw(&path);
-    old.execute_batch("ALTER TABLE registration_actions DROP COLUMN phase;")
-        .expect("the v7 table has no phase column");
-    old.pragma_update(None, "user_version", 7_i64)
-        .expect("the fixture declares schema 7");
-    drop(old);
+    drop(testing::create_v7_database(&path));
     assert_eq!(testing::identity(&path).1, 7);
+    let tables = testing::tables(&path);
+    assert!(
+        !tables
+            .iter()
+            .any(|name| name == "network_activity_schedules")
+    );
+    assert!(!tables.iter().any(|name| name == "network_activity_windows"));
 
     let migrated = store_at(&path);
     let actions = migrated
@@ -2877,6 +2856,7 @@ fn predecessor_fixture(path: &std::path::Path, version: i64) {
         5 => drop(testing::create_v5_database(path)),
         6 => drop(testing::create_v6_database(path)),
         7 => drop(testing::create_v7_database(path)),
+        8 => drop(testing::create_v8_database(path)),
         other => panic!("no fixture for schema {other}"),
     };
 }
@@ -2919,6 +2899,24 @@ async fn every_supported_predecessor_schema_opens_and_reaches_the_current_versio
                 .expect("the schema 7 action survives migration");
             assert_eq!(actions.len(), 1);
             assert_eq!(actions[0].phase, RegistrationActionPhase::PostJoin);
+            assert_eq!(actions[0].payload.expose(), "IDENTIFY synthetic-secret");
+        }
+        if version == 8 {
+            let handle = store.handle();
+            assert_eq!(
+                handle.load_activity_schedule(NetworkId(1)).await.unwrap(),
+                None
+            );
+            assert_eq!(
+                testing::count(&path, "SELECT count(*) FROM history_events"),
+                3
+            );
+            let actions = handle
+                .load_registration_actions(NetworkId(1))
+                .await
+                .unwrap();
+            assert_eq!(actions.len(), 1);
+            assert_eq!(actions[0].phase, RegistrationActionPhase::PreJoin);
             assert_eq!(actions[0].payload.expose(), "IDENTIFY synthetic-secret");
         }
         store.shutdown().expect("store shuts down");
