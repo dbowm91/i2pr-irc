@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: dbowm91/i2pr
-          ref: c3f8c485940db45907d8f4e392443e71bd9e5c2a
+          ref: 82a6648bd299d0daefb83b892827ef3ccd716093
           path: router
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
@@ -32,7 +32,7 @@ jobs:
       - name: Adapt the exact test-only signed-package harness
         run: |
           cd router
-          test "$(git rev-parse HEAD)" = c3f8c485940db45907d8f4e392443e71bd9e5c2a
+          test "$(git rev-parse HEAD)" = 82a6648bd299d0daefb83b892827ef3ccd716093
           cd ..
           python3 managed-probe/qualify.py router
           cd router

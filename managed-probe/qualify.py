@@ -5,18 +5,8 @@ import sys
 
 path = pathlib.Path(sys.argv[1]) / "crates/i2pr-daemon/src/app_runtime_qualification.rs"
 source = path.read_text()
-signature = "    fn signed_fixture_package(path: &Path, app_id: &AppId, application: &[u8]) -> String {"
-assert source.count(signature) == 1
-source = source.replace(signature, """    fn signed_fixture_package(path: &Path, app_id: &AppId, application: &[u8]) -> String {
-        signed_fixture_package_with_capabilities(path, app_id, application, &["sam", "i2cp"])
-    }
-
-    fn signed_fixture_package_with_capabilities(
-        path: &Path, app_id: &AppId, application: &[u8], capabilities: &[&str],
-    ) -> String {""")
-marker = '"requested_capabilities": ["sam", "i2cp"],'
-assert source.count(marker) == 1
-source = source.replace(marker, '"requested_capabilities": capabilities,')
+assert source.count("    fn signed_fixture_package_with_capabilities(") == 1
+assert source.count('"requested_capabilities": capabilities,') == 1
 marker = "    async fn wait_for_managed_transcripts("
 assert source.count(marker) == 1
 source = source.replace(marker, """    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
