@@ -40,6 +40,15 @@ Plan 054 is active after evidence-based closure of Plan 053; final live controll
 
 Plans 050-053 are closed with evidence at `plans/closure/standalone/`. The daemon listener is enabled by the provisioned credentials and key; Plan 054 is active and gated on live product-path qualification.
 
+## Corrective qualification
+
+| Plan | Status | Class | Handoff |
+|---|---|---|---|
+| 055 — Legacy preload tag correctness and same-server identity qualification | active | correctness + qualification | plans/implementation/standalone/055-legacy-preload-and-identity.md |
+| 056 — Contiguous legacy live-write receipts | active | correctness + qualification | plans/implementation/standalone/056-legacy-live-receipts.md |
+
+Plan 056 qualifies contiguous legacy live-write receipts; opt-in per-identity activity windows remain separately scoped. No M010 live product-path closure is claimed.
+
 ## Recently closed implementation plans
 
 | Plan | Status | Class | Source roadmap | Closure |

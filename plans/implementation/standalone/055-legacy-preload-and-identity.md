@@ -1,0 +1,9 @@
+# Plan 055 — Legacy preload and same-server identity qualification
+
+Status: active.
+
+Automatic legacy playback already follows initial state projection and uses bounded history, a per-client cursor, and actual playback writer receipts. Fix the retained frame tag projection for each client: no stale batch/label references, no unnegotiated tags, keep negotiated upstream timestamp metadata. Preserve history serialization, limits, explicit CHATHISTORY behavior, detached channel policy and cursor ownership.
+
+A NetworkId is already its durable upstream identity, independent of endpoint, nickname or local attachment. Prove two separate nicknames against the same synthetic local SAM/IRC service through the production standalone daemon, distinct sessions, explicit pre-registration binds, identical Operator credential/profile, correct outbound routing, restart and scope cleanup. Synthetic SAM session IDs are not evidence of real Destination uniqueness; real router transport remains separately qualified.
+
+Follow-ups (not part of this corrective): live fanout currently queues frames independently of journal append and playback cursor advance. A contiguous per-buffer receipt ledger must correlate actual writer completion with durable event IDs, preserve pending missed ranges and admit no cursor leap across an undelivered event. Crash conservatively redelivers. Never advance merely on queue acceptance. An optional disabled-by-default per-Network activity policy must keep user local detach distinct from upstream scheduled offline, specify timezone/day/DST and restart semantics, bound jitter and manual override, obey global connect budget, and retain independent SAM scopes. Randomness is not an anonymity guarantee. The future console should use the same typed engine/controller, not a second bouncer.

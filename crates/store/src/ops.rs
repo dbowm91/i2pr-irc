@@ -1124,6 +1124,46 @@ pub(crate) fn advance_cursor(
     Ok(next)
 }
 
+/// Retires only the next retained event for this client and buffer.
+pub(crate) fn advance_cursor_if_next(
+    connection: &mut Connection,
+    client: ClientId,
+    buffer: BufferId,
+    to: HistoryEventId,
+) -> Result<bool, StoreError> {
+    let transaction = connection
+        .transaction()
+        .map_err(|error| sql(error, CommitState::RolledBack))?;
+    let client = to_sql_id(client.0)?;
+    let buffer = to_sql_id(buffer.0)?;
+    let event = to_sql_id(to.0)?;
+    let next: Option<i64> = transaction
+        .query_row(
+            "SELECT event_id FROM history_events WHERE buffer_id=?1
+             AND event_id > COALESCE((SELECT event_id FROM client_cursors
+                 WHERE client_id=?2 AND buffer_id=?1), 0)
+             ORDER BY event_id LIMIT 1",
+            params![buffer, client],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| sql(error, CommitState::RolledBack))?;
+    if next != Some(event) {
+        return Ok(false);
+    }
+    transaction
+        .execute(
+            "INSERT INTO client_cursors (client_id, buffer_id, event_id) VALUES (?1, ?2, ?3)
+             ON CONFLICT(client_id, buffer_id) DO UPDATE SET event_id=excluded.event_id",
+            params![client, buffer, event],
+        )
+        .map_err(|error| sql(error, CommitState::RolledBack))?;
+    transaction
+        .commit()
+        .map_err(|error| sql(error, CommitState::Unknown))?;
+    Ok(true)
+}
+
 /// Reads the operator read marker for one Buffer.
 pub(crate) fn get_read_marker(
     connection: &Connection,
