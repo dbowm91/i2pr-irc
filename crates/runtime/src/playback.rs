@@ -93,9 +93,11 @@ pub(crate) async fn deliver_events(
     for event in events {
         let line = match replay_frame(&event, handle.capabilities()) {
             Ok(line) => line,
-            // A retained payload that no longer fits the wire limit is skipped rather
-            // than truncated into a different message.
-            Err(_) => continue,
+            // A malformed retained predecessor must not be silently retired.
+            Err(_) => {
+                outcome.more_pending = true;
+                break;
+            }
         };
         let ack = match queue_acknowledged(handle, &line) {
             Ok(ack) => ack,
@@ -113,8 +115,12 @@ pub(crate) async fn deliver_events(
                 // The cursor advances only now, after the bytes are on the socket.
                 // A failed commit leaves the cursor where it was, so the event is
                 // delivered again rather than being skipped.
-                if let Ok(position) = journal.advance_cursor(client, buffer, event.event).await {
-                    outcome.cursor = Some(position);
+                match journal.advance_cursor(client, buffer, event.event).await {
+                    Ok(position) => outcome.cursor = Some(position),
+                    Err(_) => {
+                        outcome.more_pending = true;
+                        break;
+                    }
                 }
             }
             AckOutcome::TimedOut => {

@@ -1206,6 +1206,85 @@ async fn cursors_and_read_markers_move_only_forward() {
 }
 
 #[tokio::test]
+async fn conditional_live_cursor_commits_only_the_next_retained_event() {
+    let dir = testing::temp_dir("conditional-cursor");
+    let store = store_at(&dir.db("conditional.sqlite3"));
+    let handle = store.handle_clone();
+    let network = NetworkId(1);
+    handle.save_network(&record(1, &[])).await.unwrap();
+    let buffer = handle
+        .resolve_buffer(network, BufferKind::Channel, "#room")
+        .await
+        .unwrap()
+        .buffer;
+    let other = handle
+        .resolve_buffer(network, BufferKind::Channel, "#else")
+        .await
+        .unwrap()
+        .buffer;
+    let (client, _) = handle.create_client("phone").await.unwrap();
+    let (second, _) = handle.create_client("laptop").await.unwrap();
+    let mut ids = Vec::new();
+    for (index, (buffer, target)) in [(buffer, "#room"), (other, "#else"), (buffer, "#room")]
+        .into_iter()
+        .enumerate()
+    {
+        let event = handle
+            .append_history(&[NewHistoryEvent {
+                network,
+                buffer,
+                received_at: WallTime(index as i64),
+                server_time: None,
+                msgid: None,
+                direction: EventDirection::Inbound,
+                event_class: "PRIVMSG".into(),
+                payload: format!(":a!b@c PRIVMSG {target} :m{index}").into_bytes(),
+                search: None,
+            }])
+            .await
+            .unwrap()
+            .last
+            .unwrap();
+        ids.push(event);
+    }
+    let gap = handle
+        .try_advance_cursor_if_next(client, buffer, ids[2])
+        .unwrap();
+    let wrong_buffer = handle
+        .try_advance_cursor_if_next(client, buffer, ids[1])
+        .unwrap();
+    let first = handle
+        .try_advance_cursor_if_next(client, buffer, ids[0])
+        .unwrap();
+    let duplicate = handle
+        .try_advance_cursor_if_next(client, buffer, ids[0])
+        .unwrap();
+    let next = handle
+        .try_advance_cursor_if_next(client, buffer, ids[2])
+        .unwrap();
+    assert!(!gap.await.unwrap().unwrap());
+    assert!(!wrong_buffer.await.unwrap().unwrap());
+    assert!(first.await.unwrap().unwrap());
+    assert!(!duplicate.await.unwrap().unwrap());
+    assert!(next.await.unwrap().unwrap());
+    assert_eq!(
+        handle.get_cursor(client, buffer).await.unwrap(),
+        Some(ids[2])
+    );
+    assert_eq!(handle.get_cursor(client, other).await.unwrap(), None);
+    assert_eq!(handle.get_cursor(second, buffer).await.unwrap(), None);
+    assert!(
+        !handle
+            .try_advance_cursor_if_next(second, buffer, ids[2])
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap()
+    );
+    store.shutdown().unwrap();
+}
+
+#[tokio::test]
 async fn two_clients_keep_independent_cursors_on_one_buffer() {
     let dir = testing::temp_dir("independence");
     let path = dir.db("independence.sqlite3");
