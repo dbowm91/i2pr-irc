@@ -33,6 +33,9 @@ use i2pr_irc_wire::IrcTimestamp;
 use i2pr_irc_wire::Message;
 use std::collections::BTreeMap;
 
+pub(crate) type LiveCursorCommit =
+    tokio::sync::oneshot::Receiver<Result<bool, i2pr_irc_store::StoreError>>;
+
 /// Bounded automatic backlog delivered to one legacy client, in events and bytes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BacklogCap {
@@ -466,6 +469,21 @@ impl HistoryJournal {
                 Err(classify(error.kind()))
             }
         }
+    }
+
+    pub(crate) fn try_live_cursor_commit(
+        &self,
+        client: i2pr_irc_core::ClientId,
+        buffer: BufferId,
+        event: HistoryEventId,
+    ) -> Result<LiveCursorCommit, RuntimeError> {
+        self.store
+            .try_advance_cursor_if_next(client, buffer, event)
+            .map_err(|error| classify(error.kind()))
+    }
+
+    pub(crate) fn note_live_cursor_commit(&mut self) {
+        self.health.cursors_advanced = self.health.cursors_advanced.saturating_add(1);
     }
 
     pub async fn cursor(

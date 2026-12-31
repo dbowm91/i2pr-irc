@@ -167,6 +167,12 @@ enum Request {
         to: HistoryEventId,
         reply: Reply<Result<HistoryEventId, StoreError>>,
     },
+    AdvanceCursorIfNext {
+        client: ClientId,
+        buffer: BufferId,
+        to: HistoryEventId,
+        reply: Reply<Result<bool, StoreError>>,
+    },
     GetReadMarker {
         buffer: BufferId,
         reply: Reply<Result<Option<HistoryEventId>, StoreError>>,
@@ -469,6 +475,28 @@ impl StoreHandle {
             reply,
         })
         .await
+    }
+    /// Queues a conditional cursor commit without waiting for storage.
+    /// The result is true only after the next retained event was durably retired.
+    pub fn try_advance_cursor_if_next(
+        &self,
+        client: ClientId,
+        buffer: BufferId,
+        to: HistoryEventId,
+    ) -> Result<oneshot::Receiver<Result<bool, StoreError>>, StoreError> {
+        if self.shared.closing.load(Ordering::Acquire) {
+            return Err(StoreError::new(StoreErrorKind::Stopped));
+        }
+        let (reply, response) = oneshot::channel();
+        self.sender
+            .try_send(Request::AdvanceCursorIfNext {
+                client,
+                buffer,
+                to,
+                reply,
+            })
+            .map_err(|_| StoreError::new(StoreErrorKind::QueueOverloaded))?;
+        Ok(response)
     }
     pub async fn get_read_marker(
         &self,
@@ -810,6 +838,12 @@ fn execute(connection: &mut Connection, request: Request) {
             to,
             reply,
         } => answer!(reply, ops::advance_cursor(connection, client, buffer, to)),
+        Request::AdvanceCursorIfNext {
+            client,
+            buffer,
+            to,
+            reply,
+        } => answer!(reply, ops::advance_cursor_if_next(connection, client, buffer, to)),
         Request::GetReadMarker { buffer, reply } => {
             answer!(reply, ops::get_read_marker(connection, buffer))
         }

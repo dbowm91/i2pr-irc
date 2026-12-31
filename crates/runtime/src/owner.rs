@@ -594,14 +594,19 @@ struct IngestItem {
 const LIVE_RECEIPT_CAPACITY: usize = 256;
 const LIVE_RECEIPTS_PER_TURN: usize = 32;
 
+enum LiveReceiptState {
+    Write(oneshot::Receiver<std::io::Result<()>>),
+    Commit(crate::journal::LiveCursorCommit),
+}
+
 struct LiveReceipt {
     client: ClientId,
     buffer: BufferId,
     event: HistoryEventId,
-    receipt: oneshot::Receiver<std::io::Result<()>>,
+    receipt: LiveReceiptState,
 }
 
-async fn drain_live_receipts(
+fn drain_live_receipts(
     journal: &mut crate::journal::HistoryJournal,
     pending: &mut VecDeque<LiveReceipt>,
 ) {
@@ -617,24 +622,24 @@ async fn drain_live_receipts(
             pending.push_back(live);
             continue;
         }
-        match live.receipt.try_recv() {
-            Ok(Ok(())) => {
-                // A later live receipt cannot retire a retained predecessor the
-                // profile missed, even when the profile has another attachment.
-                let cap =
-                    crate::journal::BacklogCap::new(1, i2pr_irc_store::MAX_HISTORY_QUERY_BYTES);
-                if let Ok(events) = journal.backlog(live.client, live.buffer, cap).await
-                    && events
-                        .first()
-                        .is_some_and(|event| event.event == live.event)
-                {
-                    let _ = journal
-                        .advance_cursor(live.client, live.buffer, live.event)
-                        .await;
+        match &mut live.receipt {
+            LiveReceiptState::Write(receipt) => match receipt.try_recv() {
+                Ok(Ok(())) => {
+                    if let Ok(commit) =
+                        journal.try_live_cursor_commit(live.client, live.buffer, live.event)
+                    {
+                        live.receipt = LiveReceiptState::Commit(commit);
+                        pending.push_back(live);
+                    }
                 }
-            }
-            Err(oneshot::error::TryRecvError::Empty) => pending.push_back(live),
-            Ok(Err(_)) | Err(oneshot::error::TryRecvError::Closed) => {}
+                Err(oneshot::error::TryRecvError::Empty) => pending.push_back(live),
+                Ok(Err(_)) | Err(oneshot::error::TryRecvError::Closed) => {}
+            },
+            LiveReceiptState::Commit(receipt) => match receipt.try_recv() {
+                Ok(Ok(true)) => journal.note_live_cursor_commit(),
+                Err(oneshot::error::TryRecvError::Empty) => pending.push_back(live),
+                Ok(Ok(false) | Err(_)) | Err(oneshot::error::TryRecvError::Closed) => {}
+            },
         }
     }
 }
@@ -1852,7 +1857,7 @@ impl<P: I2pStreamProvider> NetworkOwner<P> {
                 _ = stopped(stop) => break Ok(()),
                 command = attach => {
                     if let Some(command) = command {
-                        drain_live_receipts(&mut journal, &mut live_receipts).await;
+                        drain_live_receipts(&mut journal, &mut live_receipts);
                         self.handle_command(
                             command,
                             generation,
@@ -1877,7 +1882,7 @@ impl<P: I2pStreamProvider> NetworkOwner<P> {
                     // own stop path ends the generation.
                     let Some(event) = event else { break Ok(()) };
                     if matches!(&event, SessionEvent::Intent { intent: SessionIntent::RequestProjection, .. }) {
-                        drain_live_receipts(&mut journal, &mut live_receipts).await;
+                        drain_live_receipts(&mut journal, &mut live_receipts);
                     }
                     if let Err(error) = self.handle_session_event(
                         event,
@@ -1956,7 +1961,7 @@ impl<P: I2pStreamProvider> NetworkOwner<P> {
                                             client,
                                             buffer: item.buffer,
                                             event,
-                                            receipt,
+                                            receipt: LiveReceiptState::Write(receipt),
                                         });
                                     }
                                     self.snapshot.send_modify(|snapshot| {
@@ -1982,10 +1987,10 @@ impl<P: I2pStreamProvider> NetworkOwner<P> {
                             }
                         }
                     }
-                    drain_live_receipts(&mut journal, &mut live_receipts).await;
+                    drain_live_receipts(&mut journal, &mut live_receipts);
                 }
                 _ = reconcile_tick.tick() => {
-                    drain_live_receipts(&mut journal, &mut live_receipts).await;
+                    drain_live_receipts(&mut journal, &mut live_receipts);
                     // An idle Network still converges committed operator intent.
                     let drained = reconcile.drain(&normal_tx, generation);
                     if drained > 0 {
