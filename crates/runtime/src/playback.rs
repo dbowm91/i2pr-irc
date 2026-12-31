@@ -151,8 +151,8 @@ fn replay_frame(
     if line.len() > i2pr_irc_wire::MAX_TAGGED_LINE_BYTES {
         return Err(crate::RuntimeError::QueueOverloaded);
     }
-    let mut message =
-        i2pr_irc_wire::Message::parse(line.as_bytes()).map_err(|_| crate::RuntimeError::Protocol)?;
+    let mut message = i2pr_irc_wire::Message::parse(line.as_bytes())
+        .map_err(|_| crate::RuntimeError::Protocol)?;
     message.tags.retain(|key, _| match key.as_slice() {
         b"label" | b"batch" => false,
         b"time" => capabilities.server_time,
@@ -160,7 +160,9 @@ fn replay_frame(
         _ => capabilities.message_tags,
     });
     // Never replay generation-local routing labels or refer to a closed batch.
-    let encoded = message.encode().map_err(|_| crate::RuntimeError::Protocol)?;
+    let encoded = message
+        .encode()
+        .map_err(|_| crate::RuntimeError::Protocol)?;
     String::from_utf8(encoded).map_err(|_| crate::RuntimeError::Protocol)
 }
 
@@ -220,7 +222,11 @@ mod tests {
 
     #[test]
     fn a_retained_event_replays_as_one_framed_line() {
-        let line = replay_frame(&event(":a!b@c PRIVMSG #room :hi"), SessionCapabilities::default()).expect("replays");
+        let line = replay_frame(
+            &event(":a!b@c PRIVMSG #room :hi"),
+            SessionCapabilities::default(),
+        )
+        .expect("replays");
         assert_eq!(line, ":a!b@c PRIVMSG #room :hi\r\n");
         assert_eq!(line.matches('\n').count(), 1);
     }
@@ -229,7 +235,13 @@ mod tests {
     fn a_payload_carrying_its_own_newline_is_never_split_into_two_frames() {
         // This is exactly what the store's framing rejection prevents upstream; the
         // replay side refuses it too rather than emitting a second line.
-        assert!(replay_frame(&event("PRIVMSG #room :one\nPRIVMSG #room :two"), SessionCapabilities::default()).is_err());
+        assert!(
+            replay_frame(
+                &event("PRIVMSG #room :one\nPRIVMSG #room :two"),
+                SessionCapabilities::default()
+            )
+            .is_err()
+        );
         assert!(replay_frame(&event("PRIVMSG #room :\r"), SessionCapabilities::default()).is_err());
     }
 
@@ -237,7 +249,13 @@ mod tests {
     fn an_unencodable_or_oversized_payload_is_skipped_rather_than_truncated() {
         // A payload that is not valid UTF-8 cannot be re-framed safely, so it is
         // refused rather than written through as lossy bytes.
-        assert!(replay_frame(&event_bytes(&[0xff, 0xfe, b'x']), SessionCapabilities::default()).is_err());
+        assert!(
+            replay_frame(
+                &event_bytes(&[0xff, 0xfe, b'x']),
+                SessionCapabilities::default()
+            )
+            .is_err()
+        );
         let oversized = vec![b'x'; i2pr_irc_wire::MAX_TAGGED_LINE_BYTES + 1];
         assert!(replay_frame(&event_bytes(&oversized), SessionCapabilities::default()).is_err());
         assert!(replay_frame(&event_bytes(b""), SessionCapabilities::default()).is_err());
@@ -245,7 +263,9 @@ mod tests {
 
     #[test]
     fn retained_tags_are_filtered_by_session_and_never_reuse_routing_metadata() {
-        let history = event("@account=alice;batch=old;label=old;+custom=kept;time=2026-01-01T00:00:00.000Z :a!b@c PRIVMSG #room :hi");
+        let history = event(
+            "@account=alice;batch=old;label=old;+custom=kept;time=2026-01-01T00:00:00.000Z :a!b@c PRIVMSG #room :hi",
+        );
         let bare = replay_frame(&history, SessionCapabilities::default()).expect("bare");
         assert_eq!(bare, ":a!b@c PRIVMSG #room :hi\r\n");
 

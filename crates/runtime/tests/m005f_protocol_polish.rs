@@ -1138,7 +1138,11 @@ async fn automatic_backlog_respects_each_legacy_clients_tag_surface() {
             .find(|line| line.ends_with("PRIVMSG #room :legacy replay body"))
             .expect("retained line arrived automatically");
         assert_eq!(line.contains("+custom=kept"), wants_tags, "{line}");
-        assert_eq!(line.contains("time=2026-01-01T00:00:00.000Z"), wants_time, "{line}");
+        assert_eq!(
+            line.contains("time=2026-01-01T00:00:00.000Z"),
+            wants_time,
+            "{line}"
+        );
         if !wants_tags {
             assert!(line.starts_with(":alice!u@h "), "{line}");
         }
