@@ -1,11 +1,15 @@
-use i2pr_irc_core::{ActivitySchedule, ActivityWindow, I2pEndpoint, NetworkId, VirtualWallClock};
+use i2pr_irc_core::{
+    ActivitySchedule, ActivityWindow, ClientId, I2pEndpoint, NetworkId, SessionId, VirtualWallClock,
+};
 use i2pr_irc_runtime::{
-    RuntimeControlHandle, RuntimeController, RuntimeError,
+    AdmissionOutcome, RuntimeControlHandle, RuntimeController, RuntimeError,
+    admission::{DownstreamAdmission, NetworkSelection},
     reconnect::{ReconnectBudget, ReconnectScheduler},
 };
 use i2pr_irc_store::{NetworkRecord, Store, StorePath, testing};
-use i2pr_irc_testkit::{FakeI2pStreamProvider, FaultScript};
+use i2pr_irc_testkit::{FakeI2pStreamProvider, FaultScript, ScriptedStream};
 use std::{sync::Arc, time::Duration};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const CEILING: Duration = Duration::from_secs(15);
 const THURSDAY: u32 = 3 * 24 * 60 * 60;
@@ -96,6 +100,49 @@ async fn scheduled_identity_waits_and_reopens_without_affecting_always_on_identi
             .unwrap(),
         Err(RuntimeError::ActivityPaused)
     ));
+
+    let (mut client, stream, _faults) = ScriptedStream::pair(FaultScript::default());
+    let admission = DownstreamAdmission::with_registration_timeout(
+        Some(NetworkSelection {
+            network: scheduled,
+            expected_nick: "alpha".into(),
+        }),
+        control.clone(),
+        SessionId(101),
+        ClientId(7),
+        CEILING,
+    );
+    let attachment = tokio::spawn(async move { admission.run(Box::new(stream)).await });
+    client
+        .write_all(b"NICK alpha\r\nUSER user 0 * :client\r\n")
+        .await
+        .unwrap();
+    tokio::time::timeout(CEILING, async {
+        let mut response = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            let count = client.read(&mut buf).await.unwrap();
+            assert_ne!(count, 0, "client closed before activity refusal");
+            response.extend_from_slice(&buf[..count]);
+            assert!(response.len() <= 16 * 1024);
+            if response
+                .windows(b"ERROR :Upstream unavailable\r\n".len())
+                .any(|window| window == b"ERROR :Upstream unavailable\r\n")
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        tokio::time::timeout(CEILING, attachment)
+            .await
+            .unwrap()
+            .unwrap(),
+        AdmissionOutcome::Refused
+    );
+    assert_eq!(provider.requested_scopes(), vec![always_on]);
 
     clock.advance(10).unwrap();
     wait_for_scope(&provider, scheduled).await;
