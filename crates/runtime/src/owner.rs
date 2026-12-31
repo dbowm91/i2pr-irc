@@ -36,6 +36,7 @@ use crate::{
 };
 use i2pr_irc_core::{
     ByteStream, ClientId, ConnectionGeneration, I2pStreamProvider, NetworkId, SessionId,
+    WallClock,
 };
 use i2pr_irc_store::{
     BufferId, BufferKind, CommitState, HistoryEventId, NetworkRecord, StoreError, StoreHandle,
@@ -940,12 +941,33 @@ impl ChannelPolicy for StoreChannelPolicy {
     }
 }
 
+/// Civil-time observations for admission to a new upstream generation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ActivityAdmission {
+    Open,
+    Paused,
+    Unavailable,
+}
+
+impl ActivityAdmission {
+    fn refusal(self) -> RuntimeError {
+        match self {
+            Self::Paused => RuntimeError::ActivityPaused,
+            Self::Unavailable => RuntimeError::ActivityUnavailable,
+            Self::Open => RuntimeError::InvalidConfig,
+        }
+    }
+}
+
+const ACTIVITY_RECHECK_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Owns one Network across connection generations and any number of local sessions.
 pub struct NetworkOwner<P> {
     provider: P,
     network: NetworkId,
     context: crate::catalog::SupervisorContext,
     store: StoreHandle,
+    activity_clock: Option<Arc<dyn WallClock>>,
     /// Durable channel policy, held behind its own trait so the ambiguous-commit
     /// branch is reachable from a test without a corrupt database.
     policy: Arc<dyn ChannelPolicy>,
@@ -1039,6 +1061,12 @@ impl<P: I2pStreamProvider> NetworkOwner<P> {
         self
     }
 
+    /// Enables durable activity admission on controller-owned Networks.
+    pub(crate) fn with_activity_clock(mut self, clock: Arc<dyn WallClock>) -> Self {
+        self.activity_clock = Some(clock);
+        self
+    }
+
     /// [`NetworkOwner::with_snapshot_channel`] with the durable channel policy supplied
     /// by the caller.
     ///
@@ -1070,6 +1098,7 @@ impl<P: I2pStreamProvider> NetworkOwner<P> {
             network: context.network,
             context,
             store,
+            activity_clock: None,
             policy,
             presence: std::sync::Mutex::new(presence),
             control: None,
@@ -1214,6 +1243,78 @@ impl<P: I2pStreamProvider> NetworkOwner<P> {
         });
     }
 
+    async fn activity_admission(&self) -> ActivityAdmission {
+        let Some(clock) = &self.activity_clock else {
+            return ActivityAdmission::Open;
+        };
+        match self.store.load_activity_schedule(self.network).await {
+            Ok(None) => ActivityAdmission::Open,
+            Ok(Some(schedule)) => match schedule.decision_at(self.network, clock.now()) {
+                Ok(decision) if decision.active => ActivityAdmission::Open,
+                Ok(_) => ActivityAdmission::Paused,
+                Err(_) => ActivityAdmission::Unavailable,
+            },
+            Err(_) => ActivityAdmission::Unavailable,
+        }
+    }
+
+    async fn wait_activity_admission(
+        &self,
+        commands: &mut mpsc::Receiver<SupervisorCommand>,
+        stop: &mut watch::Receiver<bool>,
+        pending_attach: &mut Vec<(SessionId, ClientId, Box<dyn ByteStream>)>,
+    ) -> bool {
+        loop {
+            let admission = tokio::select! {
+                biased;
+                _ = stopped(stop) => return false,
+                admission = self.activity_admission() => admission,
+            };
+            if admission == ActivityAdmission::Open {
+                return true;
+            }
+            pending_attach.clear();
+            self.snapshot.send_modify(|snapshot| {
+                snapshot.phase = Some(Phase::Idle);
+                snapshot.generation = None;
+                snapshot.attached_sessions = 0;
+                snapshot.next_retry_delay = None;
+                snapshot.advertisement.clear();
+                snapshot.last_error = Some(crate::error_class(&Err(admission.refusal())));
+            });
+            let poll = tokio::time::sleep(ACTIVITY_RECHECK_INTERVAL);
+            tokio::pin!(poll);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stopped(stop) => return false,
+                    _ = &mut poll => break,
+                    command = commands.recv() => match command {
+                        Some(SupervisorCommand::Attach { reply, .. })
+                        | Some(SupervisorCommand::Reconcile { reply })
+                        | Some(SupervisorCommand::ChannelPolicy { reply, .. }) => {
+                            let _ = reply.send(Err(admission.refusal()));
+                        }
+                        Some(SupervisorCommand::AttachPrepared { session, reply }) => {
+                            tokio::select! {
+                                biased;
+                                _ = stopped(stop) => return false,
+                                _ = session.refuse("ERROR :Upstream unavailable\r\n") => {}
+                            }
+                            let _ = reply.send(Err(admission.refusal()));
+                        }
+                        Some(SupervisorCommand::Session { .. }) => {}
+                        Some(SupervisorCommand::Stop { reply }) => {
+                            let _ = reply.send(());
+                            return false;
+                        }
+                        None => return false,
+                    }
+                }
+            }
+        }
+    }
+
     /// Runs the Network owner until stopped.
     ///
     /// Session attachment and upstream ownership are independent: sessions attach and
@@ -1238,6 +1339,13 @@ impl<P: I2pStreamProvider> NetworkOwner<P> {
                 self.set_phase(Phase::Stopped, Some(ConnectionGeneration(generation)));
                 return Ok(());
             }
+            if !self
+                .wait_activity_admission(&mut commands, &mut stop, &mut pending_attach)
+                .await
+            {
+                self.set_phase(Phase::Stopped, Some(ConnectionGeneration(generation)));
+                return Ok(());
+            }
             generation = generation
                 .checked_add(1)
                 .ok_or(RuntimeError::GenerationExhausted)?;
@@ -1259,6 +1367,20 @@ impl<P: I2pStreamProvider> NetworkOwner<P> {
                     }
                 },
             };
+            // A wait for the shared permit can extend beyond an activity boundary.
+            let admitted = tokio::select! {
+                biased;
+                _ = stopped(&mut stop) => {
+                    self.set_phase(Phase::Stopped, Some(ConnectionGeneration(generation)));
+                    return Ok(());
+                }
+                admission = self.activity_admission() => admission == ActivityAdmission::Open,
+            };
+            if !admitted {
+                drop(permit);
+                pending_attach.clear();
+                continue;
+            }
             self.set_phase(Phase::Connecting, Some(ConnectionGeneration(generation)));
             let connection = tokio::select! {
                 _ = stopped(&mut stop) => {

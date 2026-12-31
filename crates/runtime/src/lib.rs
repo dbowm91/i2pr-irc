@@ -153,6 +153,10 @@ pub enum RuntimeError {
     NickExhausted,
     #[error("invalid network configuration")]
     InvalidConfig,
+    #[error("upstream activity window is closed")]
+    ActivityPaused,
+    #[error("upstream activity schedule unavailable")]
+    ActivityUnavailable,
     /// No durable or live Network carries the requested identity.
     ///
     /// Distinct from [`RuntimeError::InvalidConfig`], which reports a Network that exists
@@ -1066,6 +1070,8 @@ pub(crate) fn error_class(error: &Result<(), RuntimeError>) -> &'static str {
         Err(RuntimeError::Io(_)) => "io",
         Err(RuntimeError::Stopped) => "stopped",
         Err(RuntimeError::InvalidConfig) => "configuration",
+        Err(RuntimeError::ActivityPaused) => "activity-paused",
+        Err(RuntimeError::ActivityUnavailable) => "activity-unavailable",
         Err(RuntimeError::UnknownNetwork) => "unknown-network",
         Err(RuntimeError::QueueOverloaded) => "queue-overload",
         Err(RuntimeError::GenerationExhausted) => "generation-exhausted",
