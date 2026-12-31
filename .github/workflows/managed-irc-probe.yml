@@ -1,7 +1,7 @@
 name: Secured managed IRC probe
 on:
   push:
-    branches: [work/managed-irc-sdk-probe]
+    branches: [work/managed-irc-sdk-probe, work/managed-private-sam-irc-wire]
   pull_request:
     paths: ['managed-probe/**', '.github/workflows/managed-irc-probe.yml']
 permissions:
@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: dbowm91/i2pr
-          ref: c3f8c485940db45907d8f4e392443e71bd9e5c2a
+          ref: 82a6648bd299d0daefb83b892827ef3ccd716093
           path: router
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
@@ -32,7 +32,7 @@ jobs:
       - name: Adapt the exact test-only signed-package harness
         run: |
           cd router
-          test "$(git rev-parse HEAD)" = c3f8c485940db45907d8f4e392443e71bd9e5c2a
+          test "$(git rev-parse HEAD)" = 82a6648bd299d0daefb83b892827ef3ccd716093
           cd ..
           python3 managed-probe/qualify.py router
           cd router
@@ -47,3 +47,4 @@ jobs:
           export I2PR_EXTERNAL_APP_BINARY="$GITHUB_WORKSPACE/managed-probe/target/debug/i2pr-irc-managed-probe"
           cargo test --locked -p i2pr-daemon --lib app_runtime_qualification::tests::signed_external_irc_probe_uses_only_sam -- --exact --test-threads=1 --nocapture
           cargo test --locked -p i2pr-daemon --lib app_runtime_qualification::tests::signed_external_irc_probe_local_wire -- --exact --test-threads=1 --nocapture
+          cargo test --locked -p i2pr-daemon --lib app_runtime_qualification::tests::signed_external_irc_probe_private_sam_wire -- --exact --test-threads=1 --nocapture
