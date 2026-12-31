@@ -1103,6 +1103,51 @@ async fn history_replay_carries_a_time_only_for_a_session_that_asked() {
 }
 
 #[tokio::test]
+async fn legacy_live_writer_receipt_advances_only_the_attached_profiles_cursor() {
+    let mut runtime = Runtime::start().await;
+    let peer = runtime
+        .bring_online(1, &["#room"], "message-tags server-time")
+        .await;
+    let mut client = register_as(&runtime, NetworkId(1), SessionId(1), "", ClientId(101)).await;
+    client.settle().await;
+    runtime.upstreams[peer]
+        .write_all(b":alice!u@h PRIVMSG #room :live cursor witness\r\n")
+        .await
+        .expect("upstream writes");
+    client.until("live cursor witness\r\n").await;
+    wait_for_retained_message(&runtime, b"live cursor witness").await;
+    let handle = runtime._store.handle_clone();
+    let buffer = handle
+        .resolve_buffer(NetworkId(1), BufferKind::Channel, "#room")
+        .await
+        .expect("history buffer resolves")
+        .buffer;
+    tokio::time::timeout(CEILING, async {
+        loop {
+            if handle
+                .get_cursor(ClientId(101), buffer)
+                .await
+                .expect("cursor reads")
+                .is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("actual live write is durably acknowledged");
+    assert!(
+        handle
+            .get_cursor(ClientId(102), buffer)
+            .await
+            .expect("other cursor reads")
+            .is_none()
+    );
+    runtime.stop().await;
+}
+
+#[tokio::test]
 async fn automatic_backlog_respects_each_legacy_clients_tag_surface() {
     let mut runtime = Runtime::start().await;
     let peer = runtime
