@@ -2647,7 +2647,11 @@ async fn schema_seven_actions_migrate_to_post_join() {
     drop(testing::create_v7_database(&path));
     assert_eq!(testing::identity(&path).1, 7);
     let tables = testing::tables(&path);
-    assert!(!tables.iter().any(|name| name == "network_activity_schedules"));
+    assert!(
+        !tables
+            .iter()
+            .any(|name| name == "network_activity_schedules")
+    );
     assert!(!tables.iter().any(|name| name == "network_activity_windows"));
 
     let migrated = store_at(&path);
