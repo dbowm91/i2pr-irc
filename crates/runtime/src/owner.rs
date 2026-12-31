@@ -37,16 +37,18 @@ use crate::{
 use i2pr_irc_core::{
     ByteStream, ClientId, ConnectionGeneration, I2pStreamProvider, NetworkId, SessionId,
 };
-use i2pr_irc_store::{BufferId, BufferKind, CommitState, NetworkRecord, StoreError, StoreHandle};
+use i2pr_irc_store::{
+    BufferId, BufferKind, CommitState, HistoryEventId, NetworkRecord, StoreError, StoreHandle,
+};
 use i2pr_irc_wire::{LineDecoder, Message, TagDirection};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::Arc,
     time::Duration,
 };
 use tokio::{
     io::AsyncReadExt,
-    sync::{mpsc, watch},
+    sync::{mpsc, oneshot, watch},
     task::JoinSet,
     time::Instant,
 };
@@ -586,6 +588,55 @@ pub(crate) fn casemapped(target: &str) -> String {
 struct IngestItem {
     buffer: BufferId,
     message: Message,
+    receipts: Vec<(ClientId, oneshot::Receiver<std::io::Result<()>>)>,
+}
+
+const LIVE_RECEIPT_CAPACITY: usize = 256;
+const LIVE_RECEIPTS_PER_TURN: usize = 32;
+
+struct LiveReceipt {
+    client: ClientId,
+    buffer: BufferId,
+    event: HistoryEventId,
+    receipt: oneshot::Receiver<std::io::Result<()>>,
+}
+
+async fn drain_live_receipts(
+    journal: &mut crate::journal::HistoryJournal,
+    pending: &mut VecDeque<LiveReceipt>,
+) {
+    for _ in 0..pending.len().min(LIVE_RECEIPTS_PER_TURN) {
+        let Some(mut live) = pending.pop_front() else {
+            break;
+        };
+        if pending.iter().any(|earlier| {
+            earlier.client == live.client
+                && earlier.buffer == live.buffer
+                && earlier.event.0 < live.event.0
+        }) {
+            pending.push_back(live);
+            continue;
+        }
+        match live.receipt.try_recv() {
+            Ok(Ok(())) => {
+                // A later live receipt cannot retire a retained predecessor the
+                // profile missed, even when the profile has another attachment.
+                let cap =
+                    crate::journal::BacklogCap::new(1, i2pr_irc_store::MAX_HISTORY_QUERY_BYTES);
+                if let Ok(events) = journal.backlog(live.client, live.buffer, cap).await
+                    && events
+                        .first()
+                        .is_some_and(|event| event.event == live.event)
+                {
+                    let _ = journal
+                        .advance_cursor(live.client, live.buffer, live.event)
+                        .await;
+                }
+            }
+            Err(oneshot::error::TryRecvError::Empty) => pending.push_back(live),
+            Ok(Err(_)) | Err(oneshot::error::TryRecvError::Closed) => {}
+        }
+    }
 }
 
 /// Which attached sessions lost a live upstream frame during one line.
@@ -1697,6 +1748,7 @@ impl<P: I2pStreamProvider> NetworkOwner<P> {
             }
         }
         let (ingest_tx, mut ingest_rx) = mpsc::channel::<IngestItem>(INGEST_QUEUE_CAPACITY);
+        let mut live_receipts = VecDeque::new();
         // Response routing is generation-local and SessionId-scoped. It is created per
         // generation, so nothing can survive into a different connection.
         let mut router = ResponseRouter::default();
@@ -1800,6 +1852,7 @@ impl<P: I2pStreamProvider> NetworkOwner<P> {
                 _ = stopped(stop) => break Ok(()),
                 command = attach => {
                     if let Some(command) = command {
+                        drain_live_receipts(&mut journal, &mut live_receipts).await;
                         self.handle_command(
                             command,
                             generation,
@@ -1823,6 +1876,9 @@ impl<P: I2pStreamProvider> NetworkOwner<P> {
                     // A closed queue means the owner is being torn down; the loop's
                     // own stop path ends the generation.
                     let Some(event) = event else { break Ok(()) };
+                    if matches!(&event, SessionEvent::Intent { intent: SessionIntent::RequestProjection, .. }) {
+                        drain_live_receipts(&mut journal, &mut live_receipts).await;
+                    }
                     if let Err(error) = self.handle_session_event(
                         event,
                         &mut sessions,
@@ -1891,11 +1947,23 @@ impl<P: I2pStreamProvider> NetworkOwner<P> {
                                 journal.set_own_nick(live_nick);
                             }
                             match journal.ingest(item.buffer, &item.message).await {
-                                Ok(IngestOutcome::Recorded { .. }) => self.snapshot
-                                    .send_modify(|snapshot| {
+                                Ok(IngestOutcome::Recorded { event }) => {
+                                    for (client, receipt) in item.receipts {
+                                        if live_receipts.len() == LIVE_RECEIPT_CAPACITY {
+                                            break;
+                                        }
+                                        live_receipts.push_back(LiveReceipt {
+                                            client,
+                                            buffer: item.buffer,
+                                            event,
+                                            receipt,
+                                        });
+                                    }
+                                    self.snapshot.send_modify(|snapshot| {
                                         snapshot.history_recorded =
                                             snapshot.history_recorded.saturating_add(1)
-                                    }),
+                                    });
+                                }
                                 Ok(IngestOutcome::Skipped) => self.snapshot.send_modify(
                                     |snapshot| {
                                         snapshot.history_skipped =
@@ -1914,8 +1982,10 @@ impl<P: I2pStreamProvider> NetworkOwner<P> {
                             }
                         }
                     }
+                    drain_live_receipts(&mut journal, &mut live_receipts).await;
                 }
                 _ = reconcile_tick.tick() => {
+                    drain_live_receipts(&mut journal, &mut live_receipts).await;
                     // An idle Network still converges committed operator intent.
                     let drained = reconcile.drain(&normal_tx, generation);
                     if drained > 0 {
@@ -2523,6 +2593,10 @@ impl<P: I2pStreamProvider> NetworkOwner<P> {
         router: &mut ResponseRouter,
     ) -> Result<FanoutReport, RuntimeError> {
         let mut desynchronized = Vec::new();
+        let buffer = history_target(message)
+            .and_then(|target| buffers.get(target))
+            .copied();
+        let mut receipts = Vec::new();
         // Network state is applied exactly once per upstream line, before any routing
         // decision, so a reply delivered to a single client still updates the shared
         // view exactly as an ordinary fanout would.
@@ -2690,7 +2764,14 @@ impl<P: I2pStreamProvider> NetworkOwner<P> {
                         None => raw.to_vec(),
                     },
                 };
-                if task.handle().fanout(line).is_err() {
+                let queued = if buffer.is_some() && capabilities.wants_backlog() {
+                    task.handle().fanout_acknowledged(line).map(|receipt| {
+                        receipts.push((task.handle().client(), receipt));
+                    })
+                } else {
+                    task.handle().fanout(line)
+                };
+                if queued.is_err() {
                     // Bounded fanout: the owner never awaits the session, so a stalled
                     // client cannot delay the Network or any other client. What it cannot
                     // do is keep the client: it has now skipped a live frame, so it is
@@ -2704,12 +2785,12 @@ impl<P: I2pStreamProvider> NetworkOwner<P> {
         }
         // Only a message with a known buffer target is history-eligible. Eligibility
         // itself is decided by the journal, not here.
-        let target = history_target(message);
-        if let Some(buffer) = target.and_then(|target| buffers.get(target))
+        if let Some(buffer) = buffer
             && ingest_tx
                 .try_send(IngestItem {
-                    buffer: *buffer,
+                    buffer,
                     message: message.clone(),
+                    receipts,
                 })
                 .is_err()
         {

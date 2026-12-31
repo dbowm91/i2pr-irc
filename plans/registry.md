@@ -45,8 +45,9 @@ Plans 050-053 are closed with evidence at `plans/closure/standalone/`. The daemo
 | Plan | Status | Class | Handoff |
 |---|---|---|---|
 | 055 — Legacy preload tag correctness and same-server identity qualification | active | correctness + qualification | plans/implementation/standalone/055-legacy-preload-and-identity.md |
+| 056 — Contiguous legacy live-write receipts | active | correctness + qualification | plans/implementation/standalone/056-legacy-live-receipts.md |
 
-The follow-up live ACK cursor ledger and opt-in per-identity activity windows remain separately scoped; see Plan 055. No M010 live product-path closure is claimed.
+Plan 056 qualifies contiguous legacy live-write receipts; opt-in per-identity activity windows remain separately scoped. No M010 live product-path closure is claimed.
 
 ## Recently closed implementation plans
 

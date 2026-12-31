@@ -252,6 +252,28 @@ where
     }
 }
 
+async fn wait_for_sessions(runtime: &Runtime, expected: usize) {
+    tokio::time::timeout(CEILING, async {
+        loop {
+            let snapshot = runtime
+                .control
+                .status()
+                .await
+                .expect("controller status reads");
+            if snapshot
+                .networks
+                .iter()
+                .any(|entry| entry.network == NetworkId(1) && entry.attached_sessions == expected)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("actual session count converges");
+}
+
 async fn wait_for_retained_message(runtime: &Runtime, body: &[u8]) {
     let handle = runtime._store.handle_clone();
     let buffer = handle
@@ -806,7 +828,7 @@ async fn encrypted_store_otr_transcript_fanout_history_and_restart_stay_opaque()
         &runtime,
         NetworkId(1),
         SessionId(74),
-        "message-tags server-time batch",
+        "message-tags server-time batch draft/chathistory",
         ClientId(704),
     )
     .await;
@@ -1104,11 +1126,21 @@ async fn history_replay_carries_a_time_only_for_a_session_that_asked() {
 
 #[tokio::test]
 async fn legacy_live_writer_receipt_advances_only_the_attached_profiles_cursor() {
-    let mut runtime = Runtime::start().await;
+    let dir = testing::temp_dir("legacy-live-receipt");
+    let path = dir.db("history.sqlite3");
+    let store = Store::open_with_options(
+        &StorePath::File(path.clone()),
+        StoreOpenOptions::encrypted(StoreKey::from_bytes([0x79; 32])),
+    )
+    .expect("encrypted store opens");
+    let mut runtime = Runtime::start_with_store(store).await;
+    let profiles = runtime._store.handle_clone();
+    let (first_profile, _) = profiles.create_client("first_profile").await.unwrap();
+    let (other_profile, _) = profiles.create_client("other_profile").await.unwrap();
     let peer = runtime
         .bring_online(1, &["#room"], "message-tags server-time")
         .await;
-    let mut client = register_as(&runtime, NetworkId(1), SessionId(1), "", ClientId(101)).await;
+    let mut client = register_as(&runtime, NetworkId(1), SessionId(1), "", first_profile).await;
     client.settle().await;
     runtime.upstreams[peer]
         .write_all(b":alice!u@h PRIVMSG #room :live cursor witness\r\n")
@@ -1125,7 +1157,7 @@ async fn legacy_live_writer_receipt_advances_only_the_attached_profiles_cursor()
     tokio::time::timeout(CEILING, async {
         loop {
             if handle
-                .get_cursor(ClientId(101), buffer)
+                .get_cursor(first_profile, buffer)
                 .await
                 .expect("cursor reads")
                 .is_some()
@@ -1139,11 +1171,211 @@ async fn legacy_live_writer_receipt_advances_only_the_attached_profiles_cursor()
     .expect("actual live write is durably acknowledged");
     assert!(
         handle
-            .get_cursor(ClientId(102), buffer)
+            .get_cursor(other_profile, buffer)
             .await
             .expect("other cursor reads")
             .is_none()
     );
+    let mut other = register_as(
+        &runtime,
+        NetworkId(1),
+        SessionId(2),
+        "message-tags server-time",
+        other_profile,
+    )
+    .await;
+    other.until("live cursor witness\r\n").await;
+    other.settle().await;
+    drop(client);
+    wait_for_sessions(&runtime, 1).await;
+    runtime.upstreams[peer]
+        .write_all(
+            b"@time=2026-01-01T00:00:00.000Z :alice!u@h PRIVMSG #room :missed while detached\r\n",
+        )
+        .await
+        .expect("upstream writes");
+    other.until("missed while detached\r\n").await;
+    wait_for_retained_message(&runtime, b"missed while detached").await;
+    let mut reattached = register_as(&runtime, NetworkId(1), SessionId(3), "", first_profile).await;
+    reattached.until("missed while detached\r\n").await;
+    reattached.settle().await;
+    assert!(!reattached.since(0).contains("live cursor witness"));
+    assert!(
+        !reattached
+            .since(0)
+            .contains("time=2026-01-01T00:00:00.000Z")
+    );
+    let last = handle
+        .query_history(&HistoryQuery {
+            buffer,
+            bound: HistoryQueryBound {
+                after: None,
+                before: None,
+                limit: 10,
+            },
+        })
+        .await
+        .unwrap()
+        .last()
+        .unwrap()
+        .event;
+    tokio::time::timeout(CEILING, async {
+        loop {
+            if handle.get_cursor(first_profile, buffer).await.unwrap() == Some(last)
+                && handle.get_cursor(other_profile, buffer).await.unwrap() == Some(last)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("both profile cursors reach their own written history");
+    runtime.stop().await;
+    let reopened = Store::open_with_options(
+        &StorePath::File(path),
+        StoreOpenOptions::encrypted(StoreKey::from_bytes([0x79; 32])),
+    )
+    .expect("encrypted store restarts");
+    let handle = reopened.handle_clone();
+    assert_eq!(
+        handle.get_cursor(first_profile, buffer).await.unwrap(),
+        Some(last)
+    );
+    assert_eq!(
+        handle.get_cursor(other_profile, buffer).await.unwrap(),
+        Some(last)
+    );
+    reopened.shutdown().expect("reopened store shuts down");
+}
+
+#[tokio::test]
+async fn stalled_live_writer_never_retires_unwritten_history() {
+    let mut runtime = Runtime::start().await;
+    let profiles = runtime._store.handle_clone();
+    let (blocked_profile, _) = profiles.create_client("blocked_profile").await.unwrap();
+    let (healthy_profile, _) = profiles.create_client("healthy_profile").await.unwrap();
+    let peer = runtime.bring_online(1, &["#room"], "").await;
+    let mut blocked = register_as(&runtime, NetworkId(1), SessionId(1), "", blocked_profile).await;
+    let mut healthy = register_as(
+        &runtime,
+        NetworkId(1),
+        SessionId(2),
+        "message-tags",
+        healthy_profile,
+    )
+    .await;
+    blocked.settle().await;
+    healthy.settle().await;
+    blocked._script.stall_write(1, true);
+    runtime.upstreams[peer]
+        .write_all(b":alice!u@h PRIVMSG #room :not yet written\r\n")
+        .await
+        .unwrap();
+    healthy.until("not yet written\r\n").await;
+    wait_for_retained_message(&runtime, b"not yet written").await;
+    let handle = runtime._store.handle_clone();
+    let buffer = handle
+        .resolve_buffer(NetworkId(1), BufferKind::Channel, "#room")
+        .await
+        .unwrap()
+        .buffer;
+    tokio::time::timeout(CEILING, async {
+        loop {
+            if handle
+                .get_cursor(healthy_profile, buffer)
+                .await
+                .unwrap()
+                .is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("healthy writer commits independently");
+    assert_eq!(
+        handle.get_cursor(blocked_profile, buffer).await.unwrap(),
+        None
+    );
+    blocked._script.close_write(1);
+    drop(blocked);
+    wait_for_sessions(&runtime, 1).await;
+    assert_eq!(
+        handle.get_cursor(blocked_profile, buffer).await.unwrap(),
+        None
+    );
+    let mut again = register_as(&runtime, NetworkId(1), SessionId(3), "", blocked_profile).await;
+    again.until("not yet written\r\n").await;
+    runtime.stop().await;
+}
+
+#[tokio::test]
+async fn live_receipt_cannot_leap_over_a_capped_legacy_backlog() {
+    let mut runtime = Runtime::start().await;
+    let profiles = runtime._store.handle_clone();
+    let (profile, _) = profiles.create_client("profile").await.unwrap();
+    let peer = runtime.bring_online(1, &["#room"], "").await;
+    for index in 0..51 {
+        let line = format!(":alice!u@h PRIVMSG #room :retained {index:02}\r\n");
+        runtime.upstreams[peer]
+            .write_all(line.as_bytes())
+            .await
+            .expect("upstream writes");
+    }
+    let handle = runtime._store.handle_clone();
+    let buffer = handle
+        .resolve_buffer(NetworkId(1), BufferKind::Channel, "#room")
+        .await
+        .expect("history buffer resolves")
+        .buffer;
+    let retained = tokio::time::timeout(CEILING, async {
+        loop {
+            let page = handle
+                .query_history(&HistoryQuery {
+                    buffer,
+                    bound: HistoryQueryBound {
+                        after: None,
+                        before: None,
+                        limit: 100,
+                    },
+                })
+                .await
+                .expect("history reads");
+            if page.len() == 51 {
+                break page;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("all retained events are durable");
+    let mut client = register_as(&runtime, NetworkId(1), SessionId(1), "", profile).await;
+    client.until("retained 49\r\n").await;
+    client.settle().await;
+    assert!(!client.since(0).contains("retained 50\r\n"));
+    assert_eq!(
+        handle.get_cursor(profile, buffer).await.unwrap(),
+        Some(retained[49].event)
+    );
+    runtime.upstreams[peer]
+        .write_all(b":alice!u@h PRIVMSG #room :later live\r\n")
+        .await
+        .expect("upstream writes");
+    client.until("later live\r\n").await;
+    client.settle().await;
+    // The already-written later event may be replayed; the missed predecessor must
+    // not be silently retired by its receipt.
+    assert_eq!(
+        handle.get_cursor(profile, buffer).await.unwrap(),
+        Some(retained[49].event)
+    );
+    drop(client);
+    wait_for_sessions(&runtime, 0).await;
+    let mut again = register_as(&runtime, NetworkId(1), SessionId(2), "", profile).await;
+    again.until("later live\r\n").await;
+    assert!(again.since(0).contains("retained 50\r\n"));
     runtime.stop().await;
 }
 
@@ -1162,22 +1394,41 @@ async fn automatic_backlog_respects_each_legacy_clients_tag_surface() {
         .await
         .expect("upstream writes while no client is attached");
     wait_for_retained_message(&runtime, b"legacy replay body").await;
+    let long_tag = "x".repeat(600);
+    let wire = format!("@+custom={long_tag} :alice!u@h PRIVMSG #room :large retained tag\r\n");
+    runtime.upstreams[peer]
+        .write_all(wire.as_bytes())
+        .await
+        .unwrap();
+    wait_for_retained_message(&runtime, b"large retained tag").await;
 
     for (index, capabilities, wants_tags, wants_time) in [
         (1, "", false, false),
         (2, "message-tags", true, false),
         (3, "message-tags server-time", true, true),
     ] {
+        let (profile, _) = runtime
+            ._store
+            .handle_clone()
+            .create_client(&format!("legacy-{index}"))
+            .await
+            .unwrap();
         let mut client = register_as(
             &runtime,
             NetworkId(1),
             SessionId(index),
             capabilities,
-            ClientId(100 + index),
+            profile,
         )
         .await;
         client.until("legacy replay body\r\n").await;
+        client.until("large retained tag\r\n").await;
         let replay = client.since(0);
+        let long = replay
+            .lines()
+            .find(|line| line.ends_with("PRIVMSG #room :large retained tag"))
+            .unwrap();
+        assert_eq!(long.contains(&long_tag), wants_tags);
         let line = replay
             .lines()
             .find(|line| line.ends_with("PRIVMSG #room :legacy replay body"))

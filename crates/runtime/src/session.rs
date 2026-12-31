@@ -638,6 +638,16 @@ impl SessionHandle {
             .try_send(crate::downstream::QueuedFrame::Fire(bytes))
             .map_err(|_| RuntimeError::QueueOverloaded)
     }
+    pub(crate) fn fanout_acknowledged(
+        &self,
+        bytes: Vec<u8>,
+    ) -> Result<oneshot::Receiver<io::Result<()>>, RuntimeError> {
+        let (ack, receipt) = oneshot::channel();
+        self.normal_tx
+            .try_send(crate::downstream::QueuedFrame::Ack(bytes, ack))
+            .map_err(|_| RuntimeError::QueueOverloaded)?;
+        Ok(receipt)
+    }
     /// This attachment's negotiated capabilities.
     /// What this bouncer currently advertises to this session.
     pub fn advertised(&self) -> Vec<String> {
@@ -1885,18 +1895,10 @@ pub(crate) fn queue_acknowledged(
     handle: &SessionHandle,
     line: &str,
 ) -> Result<oneshot::Receiver<io::Result<()>>, RuntimeError> {
-    if line.len() > i2pr_irc_wire::MAX_LINE_BYTES || !line.ends_with("\r\n") {
+    if !line.ends_with("\r\n") || i2pr_irc_wire::Message::parse(line.as_bytes()).is_err() {
         return Err(RuntimeError::Protocol);
     }
-    let (ack, response) = oneshot::channel();
-    handle
-        .normal_tx
-        .try_send(crate::downstream::QueuedFrame::Ack(
-            line.as_bytes().to_vec(),
-            ack,
-        ))
-        .map_err(|_| RuntimeError::QueueOverloaded)?;
-    Ok(response)
+    handle.fanout_acknowledged(line.as_bytes().to_vec())
 }
 
 #[cfg(test)]
