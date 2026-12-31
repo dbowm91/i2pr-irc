@@ -2928,8 +2928,14 @@ async fn every_supported_predecessor_schema_opens_and_reaches_the_current_versio
                 handle.load_activity_schedule(NetworkId(1)).await.unwrap(),
                 None
             );
-            assert_eq!(testing::count(&path, "SELECT count(*) FROM history_events"), 3);
-            let actions = handle.load_registration_actions(NetworkId(1)).await.unwrap();
+            assert_eq!(
+                testing::count(&path, "SELECT count(*) FROM history_events"),
+                3
+            );
+            let actions = handle
+                .load_registration_actions(NetworkId(1))
+                .await
+                .unwrap();
             assert_eq!(actions.len(), 1);
             assert_eq!(actions[0].phase, RegistrationActionPhase::PreJoin);
             assert_eq!(actions[0].payload.expose(), "IDENTIFY synthetic-secret");

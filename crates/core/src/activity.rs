@@ -293,8 +293,12 @@ mod tests {
         let end = decision.next_boundary.unwrap().unix_seconds();
         assert!((140..=200).contains(&end));
 
-        let restored = ActivitySchedule::new(*schedule.seed(), schedule.windows().to_vec()).unwrap();
-        assert_eq!(restored.decision_at(NETWORK, clock.now()).unwrap(), decision);
+        let restored =
+            ActivitySchedule::new(*schedule.seed(), schedule.windows().to_vec()).unwrap();
+        assert_eq!(
+            restored.decision_at(NETWORK, clock.now()).unwrap(),
+            decision
+        );
         assert!(at(&restored, end - 1).active);
         assert!(!at(&restored, end).active);
 

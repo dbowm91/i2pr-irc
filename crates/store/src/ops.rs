@@ -7,8 +7,8 @@ use crate::{
     model::*,
 };
 use i2pr_irc_core::{
-    ActivitySchedule, ActivityWindow, BufferId, Casemapping, ClientId, HistoryEventId,
-    I2pEndpoint, MAX_ACTIVITY_WINDOWS, NetworkId,
+    ActivitySchedule, ActivityWindow, BufferId, Casemapping, ClientId, HistoryEventId, I2pEndpoint,
+    MAX_ACTIVITY_WINDOWS, NetworkId,
 };
 use i2pr_irc_wire::IrcTimestamp;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -1749,7 +1749,10 @@ pub(crate) fn save_activity_schedule(
         .map_err(|error| sql(error, CommitState::RolledBack))?;
     let id = require_schedule_network(&transaction, network)?;
     transaction
-        .execute("DELETE FROM network_activity_windows WHERE network_id=?1", [id])
+        .execute(
+            "DELETE FROM network_activity_windows WHERE network_id=?1",
+            [id],
+        )
         .map_err(|error| sql(error, CommitState::RolledBack))?;
     transaction
         .execute(
