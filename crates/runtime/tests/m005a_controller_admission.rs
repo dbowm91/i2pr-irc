@@ -336,8 +336,7 @@ async fn read_until_all<R: AsyncReadExt + Unpin>(stream: &mut R, needles: &[&[u8
             let count = stream.read(&mut chunk).await.expect("scripted read");
             assert!(
                 count > 0,
-                "stream closed before all required frames: {:?}",
-                seen
+                "stream closed before all required frames: {seen:?}"
             );
             seen.extend_from_slice(&chunk[..count]);
             assert!(
