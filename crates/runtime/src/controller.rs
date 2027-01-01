@@ -295,26 +295,23 @@ struct QueuedControl {
     generation_scoped: bool,
 }
 
-pub(crate) async fn load_registration_actions(store: &StoreHandle, network: NetworkId) -> Result<ActionSet, RuntimeError> {
-    let rows = store.load_registration_actions(network)
+pub(crate) async fn load_registration_actions(
+    store: &StoreHandle,
+    network: NetworkId,
+) -> Result<ActionSet, RuntimeError> {
+    let rows = store
+        .load_registration_actions(network)
         .await
         .map_err(map_store)?;
     let mut actions = Vec::with_capacity(rows.len());
     for row in rows {
         let kind = match row.kind {
             i2pr_irc_store::RegistrationActionKind::Mode => crate::action::ActionKind::Mode,
-            i2pr_irc_store::RegistrationActionKind::Message => {
-                crate::action::ActionKind::Message
-            }
+            i2pr_irc_store::RegistrationActionKind::Message => crate::action::ActionKind::Message,
         };
         actions.push(
-            crate::action::RegistrationAction::from_parts(
-                kind,
-                row.target,
-                row.payload,
-                row.phase,
-            )
-            .map_err(|_| RuntimeError::InvalidConfig)?,
+            crate::action::RegistrationAction::from_parts(kind, row.target, row.payload, row.phase)
+                .map_err(|_| RuntimeError::InvalidConfig)?,
         );
     }
     ActionSet::new(actions).map_err(|_| RuntimeError::InvalidConfig)
@@ -1550,27 +1547,32 @@ mod generation_scope_tests {
     async fn abandoned_generation_request_is_not_applied_but_external_request_is() {
         let store = Store::open(&StorePath::Memory).unwrap();
         let handle = store.handle_clone();
-        let (controller, control) = RuntimeController::new(
-            FakeI2pStreamProvider::default(),
-            handle.clone(),
-        );
+        let (controller, control) =
+            RuntimeController::new(FakeI2pStreamProvider::default(), handle.clone());
         let mut controller = controller.with_activity_clock(Arc::new(VirtualWallClock::default()));
         let (reply, abandoned) = oneshot::channel();
-        control.for_generation().send(ControlRequest::Create {
-            candidate: record(NetworkId(1)),
-            reply,
-        }).unwrap();
+        control
+            .for_generation()
+            .send(ControlRequest::Create {
+                candidate: record(NetworkId(1)),
+                reply,
+            })
+            .unwrap();
         drop(abandoned);
         let (reply, external) = oneshot::channel();
-        control.send(ControlRequest::Create {
-            candidate: record(NetworkId(2)),
-            reply,
-        }).unwrap();
+        control
+            .send(ControlRequest::Create {
+                candidate: record(NetworkId(2)),
+                reply,
+            })
+            .unwrap();
         drop(external);
 
         let task = tokio::spawn(async move { controller.serve().await });
         let snapshot = tokio::time::timeout(Duration::from_secs(10), control.status())
-            .await.unwrap().unwrap();
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(snapshot.networks.len(), 1);
         assert_eq!(snapshot.networks[0].network, NetworkId(2));
         let rows = handle.load_networks().await.unwrap();
@@ -1578,7 +1580,10 @@ mod generation_scope_tests {
         assert_eq!(rows[0].network, NetworkId(2));
         control.request_stop();
         tokio::time::timeout(Duration::from_secs(10), task)
-            .await.unwrap().unwrap().unwrap();
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
         store.shutdown().unwrap();
     }
 }

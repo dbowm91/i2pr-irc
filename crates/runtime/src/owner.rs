@@ -81,26 +81,38 @@ impl GenerationControl {
         sessions: &BTreeMap<SessionId, SessionTask>,
         nick: &str,
     ) {
-        self.pending.retain(|(session, _)| sessions.contains_key(session));
-        if self.active.as_ref().is_some_and(|(session, _)| !sessions.contains_key(session)) {
+        self.pending
+            .retain(|(session, _)| sessions.contains_key(session));
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|(session, _)| !sessions.contains_key(session))
+        {
             self.active = None;
         }
         if self.active.is_some() {
             return;
         }
-        let Some((session, wire)) = self.pending.pop_front() else { return };
-        let (Some(control), Some(task)) = (control, sessions.get(&session)) else { return };
+        let Some((session, wire)) = self.pending.pop_front() else {
+            return;
+        };
+        let (Some(control), Some(task)) = (control, sessions.get(&session)) else {
+            return;
+        };
         let handle = task.handle().clone();
         let mut surface = crate::control_session::ControlSurface::new(
             control.for_generation(),
             handle,
             nick.to_owned(),
         );
-        self.active = Some((session, Box::pin(async move {
-            surface.send_initial_batch().await;
-            surface.dispatch(&wire).await;
-            surface.publish_changes().await;
-        })));
+        self.active = Some((
+            session,
+            Box::pin(async move {
+                surface.send_initial_batch().await;
+                surface.dispatch(&wire).await;
+                surface.publish_changes().await;
+            }),
+        ));
     }
 
     async fn poll_active(&mut self) {

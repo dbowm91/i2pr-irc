@@ -1244,7 +1244,12 @@ async fn bound_session_can_reconcile_its_own_channel_and_delete_its_own_owner() 
     bound.send("BOUNCER DELNETWORK 1\r\n").await;
     tokio::time::timeout(CEILING, async {
         loop {
-            if runtime.durable().await.iter().all(|record| record.network != NetworkId(1)) {
+            if runtime
+                .durable()
+                .await
+                .iter()
+                .all(|record| record.network != NetworkId(1))
+            {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1259,7 +1264,11 @@ async fn bound_session_can_reconcile_its_own_channel_and_delete_its_own_owner() 
     assert_eq!(snapshot.networks.len(), 1);
     assert_eq!(snapshot.networks[0].network, NetworkId(2));
     assert!(snapshot.networks[0].live);
-    read_until(&mut runtime.upstreams[0], b"QUIT :Bouncer shutting down\r\n").await;
+    read_until(
+        &mut runtime.upstreams[0],
+        b"QUIT :Bouncer shutting down\r\n",
+    )
+    .await;
 
     tokio::time::timeout(CEILING, async {
         let mut discarded = 0usize;
