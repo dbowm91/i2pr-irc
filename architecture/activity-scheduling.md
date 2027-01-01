@@ -1,8 +1,8 @@
 # Optional upstream activity schedules
 
-This library foundation represents an optional weekly policy for one durable Network (one IRC identity, not an endpoint or attached IRC client). A missing policy means always-on, preserving current bouncer behavior. Schema 9 migrates existing networks without enabling schedules.
+The activity-window library represents an optional weekly policy for one durable Network (one IRC identity, not an endpoint or attached IRC client). A missing policy means always-on, preserving current bouncer behavior. Schema 9 migrates existing networks without enabling schedules.
 
-The standalone daemon does not yet enforce these policies or expose a scheduling command. The following describes the typed Rust API for a future runtime controller.
+The standalone runtime controller now admits new upstream attempts only when the stored policy allows them. This is a connect-admission step, not complete scheduled connection management: a connection already in progress or online is not disconnected at a closing boundary. The daemon still has no scheduling command.
 
 - Week offsets are whole UTC seconds from Monday 00:00. Windows include the start and exclude the end; durations can cross midnight or Sunday into Monday. There is no local timezone or automatic daylight-saving adjustment.
 - An enabled policy has 1–32 non-overlapping nominal windows, including across the week boundary. Adjacent windows are accepted. Clearing the policy is distinct from an invalid or empty enabled policy.
@@ -37,3 +37,11 @@ async fn inspect_schedule(
 Use `save_activity_schedule(network, None)` to disable the library policy. Keep seeds and schedule information in the private state store; the standalone daemon's default SQLCipher store encrypts the database.
 
 An upstream schedule is not a downstream detach mechanism. When the eventual controller intentionally disconnects upstream, the bouncer cannot receive new IRC messages during that time; local retained history is separate. Timing variation is not a guarantee of anonymity or resistance to identity correlation.
+
+## Runtime connect admission
+
+Controller-created owners use the process wall clock to evaluate the stored policy before requesting a reconnect permit, then re-read and evaluate it again after admission and immediately before the provider call. A missing stored policy permits the attempt. A paused or unreadable policy holds the owner idle without calling the provider, with one-second bounded rechecks of durable state and civil time. Wall-clock jumps are evaluated in place, without replaying missed windows. The existing reconnect backoff and global budget remain in force; a wait for a permit can consume a token if the window closes before the second check.
+
+During a hold, the same durable Network and owner remain in the catalog. Operator diagnostics report idle with `activity-paused` or `activity-unavailable`; they do not imply a connection or pending reconnection. Local attachment and live-dependent commands are explicitly refused; an already registered downstream client receives a fixed unavailable error. The owner keeps no new history or messages on behalf of a missing upstream. Its SAM provider scope is not released until normal deletion or process shutdown; identities never switch between Networks.
+
+A closing window does not yet cancel an in-flight connect or disconnect a registered connection. Once that connection fails or ends, no new attempt is admitted while the policy is observed closed. Automatic joined shutdown of an online owner remains separate work, including cancellation of owner-to-controller requests while joining. Do not interpret the current step as an exact disconnection-time or anonymity guarantee. Direct low-level owners built without a runtime controller retain their existing independent API contract; the standalone daemon constructs its owners through the controller.

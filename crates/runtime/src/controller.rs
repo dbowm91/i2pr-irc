@@ -31,7 +31,7 @@ use crate::{
     owner::{NetworkOwner, NetworkSnapshot},
 };
 use async_trait::async_trait;
-use i2pr_irc_core::{I2pStreamProvider, NetworkId};
+use i2pr_irc_core::{I2pStreamProvider, NetworkId, SystemWallClock, WallClock};
 use i2pr_irc_store::{NetworkRecord, SavedNetwork, StoreError, StoreHandle};
 use std::{collections::BTreeMap, sync::Arc};
 use tokio::{
@@ -546,6 +546,7 @@ struct LiveOwner {
 /// bounded queue through which all of it is mutated.
 pub struct RuntimeController<P: I2pStreamProvider + Send + Sync + 'static> {
     provider: Arc<P>,
+    activity_clock: Arc<dyn WallClock>,
     /// The only component that mutates durable Networks.
     durable: Arc<dyn DurableNetworks>,
     catalog: NetworkCatalog,
@@ -632,6 +633,7 @@ impl<P: I2pStreamProvider + Send + Sync + 'static> RuntimeController<P> {
         (
             Self {
                 provider: Arc::new(provider),
+                activity_clock: Arc::new(SystemWallClock),
                 durable,
                 catalog,
                 live: BTreeMap::new(),
@@ -645,6 +647,12 @@ impl<P: I2pStreamProvider + Send + Sync + 'static> RuntimeController<P> {
             },
             handle,
         )
+    }
+
+    /// Injects civil time for activity-window connect admission before serving.
+    pub fn with_activity_clock(mut self, clock: Arc<dyn WallClock>) -> Self {
+        self.activity_clock = clock;
+        self
     }
 
     /// Restores durable Networks, then serves control requests until shutdown.
@@ -884,8 +892,11 @@ impl<P: I2pStreamProvider + Send + Sync + 'static> RuntimeController<P> {
         // so the owner answers its administrative requests through the same controller
         // that owns every live owner. The owner holds a bounded sender and gains no
         // authority it did not already route here.
-        .map(|owner| owner.with_control(self.handle.clone()))
-        {
+        .map(|owner| {
+            owner
+                .with_control(self.handle.clone())
+                .with_activity_clock(self.activity_clock.clone())
+        }) {
             Ok(owner) => owner,
             // Registration with process-wide accounting failed. The Network stays durable
             // and is reported as not live; it is never silently forgotten.
@@ -919,8 +930,10 @@ impl<P: I2pStreamProvider + Send + Sync + 'static> RuntimeController<P> {
     /// Stops one owner and waits for its task, so the Network is provably gone.
     async fn stop_owner(&mut self, network: NetworkId) -> Result<(), RuntimeError> {
         let Some(owner) = self.live.remove(&network) else {
+            self.catalog.remove(network);
             return Ok(());
         };
+        self.catalog.remove(network);
         // The signal first: it cannot be refused, and the owner ends its generation
         // and releases its sessions on seeing it. The command is then best-effort, so
         // the owner also ends cleanly at its next select turn.
