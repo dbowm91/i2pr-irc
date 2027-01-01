@@ -1,0 +1,53 @@
+name: Secured managed IRC owner fixture
+on:
+  push:
+    branches: [work/managed-irc-owner-lifecycle]
+  pull_request:
+    paths: ['managed-owner-probe/**', '.github/workflows/managed-irc-owner.yml']
+permissions:
+  contents: read
+jobs:
+  signed-owner:
+    name: Secured IRC owner (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: dbowm91/i2pr
+          ref: 866094d5d2f5a2018acd2e48a230b1b9d794e41c
+          path: router
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        with:
+          toolchain: '1.89.0'
+          components: rustfmt
+      - name: Build isolated static application
+        run: |
+          cargo +1.89.0 rustc --manifest-path managed-owner-probe/Cargo.toml -- -C target-feature=+crt-static
+          file managed-owner-probe/target/debug/i2pr-irc-managed-owner-probe
+          readelf -l managed-owner-probe/target/debug/i2pr-irc-managed-owner-probe
+          if readelf -l managed-owner-probe/target/debug/i2pr-irc-managed-owner-probe | grep -q INTERP; then exit 1; fi
+      - name: Adapt exact disposable signed-package harness
+        run: |
+          test "$(git -C router rev-parse HEAD)" = 866094d5d2f5a2018acd2e48a230b1b9d794e41c
+          python3 managed-owner-probe/qualify.py router
+          git -C router diff --stat
+          test "$(git -C router diff --name-only)" = crates/i2pr-daemon/src/app_runtime_qualification.rs
+      - name: Build canonical manager and apphost
+        working-directory: router
+        run: cargo +1.89.0 build --locked -p i2pr-app-fixture -p i2pr-apphost -p i2pr-appd -p i2pr-appctl
+      - name: Qualify exact signed Secured combined-grant catalog lifecycle
+        working-directory: router
+        run: |
+          export I2PR_EXTERNAL_APP_BINARY="$GITHUB_WORKSPACE/managed-owner-probe/target/debug/i2pr-irc-managed-owner-probe"
+          cargo +1.89.0 test --locked -p i2pr-daemon --lib app_runtime_qualification::tests::signed_external_irc_owner_combined_grants -- --exact --test-threads=1 --nocapture
+      - name: Check isolated probe formatting
+        run: cargo +1.89.0 fmt --manifest-path managed-owner-probe/Cargo.toml -- --check
