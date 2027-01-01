@@ -2,7 +2,7 @@
 
 The activity-window library represents an optional weekly policy for one durable Network (one IRC identity, not an endpoint or attached IRC client). A missing policy means always-on, preserving current bouncer behavior. Schema 9 migrates existing networks without enabling schedules.
 
-The standalone runtime controller now admits new upstream attempts only when the stored policy allows them. This is a connect-admission step, not complete scheduled connection management: a connection already in progress or online is not disconnected at a closing boundary. The daemon still has no scheduling command.
+The standalone runtime controller now admits new upstream attempts only when the stored policy allows them. The same admitted policy governs registration and online activity for each upstream generation. The daemon still has no scheduling command.
 
 - Week offsets are whole UTC seconds from Monday 00:00. Windows include the start and exclude the end; durations can cross midnight or Sunday into Monday. There is no local timezone or automatic daylight-saving adjustment.
 - An enabled policy has 1–32 non-overlapping nominal windows, including across the week boundary. Adjacent windows are accepted. Clearing the policy is distinct from an invalid or empty enabled policy.
@@ -36,7 +36,7 @@ async fn inspect_schedule(
 
 Use `save_activity_schedule(network, None)` to disable the library policy. Keep seeds and schedule information in the private state store; the standalone daemon's default SQLCipher store encrypts the database.
 
-An upstream schedule is not a downstream detach mechanism. When the eventual controller intentionally disconnects upstream, the bouncer cannot receive new IRC messages during that time; local retained history is separate. Timing variation is not a guarantee of anonymity or resistance to identity correlation.
+An upstream schedule is not a downstream detach mechanism. When the runtime intentionally disconnects upstream, the bouncer cannot receive new IRC messages during that time; local retained history is separate. Timing variation is not a guarantee of anonymity or resistance to identity correlation.
 
 ## Runtime connect admission
 
@@ -44,7 +44,11 @@ Controller-created owners use the process wall clock to evaluate the stored poli
 
 During a hold, the same durable Network and owner remain in the catalog. Operator diagnostics report idle with `activity-paused` or `activity-unavailable`; they do not imply a connection or pending reconnection. Local attachment and live-dependent commands are explicitly refused; an already registered downstream client receives a fixed unavailable error. The owner keeps no new history or messages on behalf of a missing upstream. Its SAM provider scope is not released until normal deletion or process shutdown; identities never switch between Networks.
 
-A closing window does not yet cancel an in-flight connect or disconnect a registered connection. Once that connection fails or ends, no new attempt is admitted while the policy is observed closed. Automatic scheduled shutdown of an online generation remains separate work. The generation-local control prerequisite below removes the controller/owner await cycle so future online closure can use the existing joined teardown. Do not interpret the current step as an exact disconnection-time or anonymity guarantee. Direct low-level owners built without a runtime controller retain their existing independent API contract; the standalone daemon constructs its owners through the controller.
+The second admission check pins a validated schedule for that connection generation. Edits to stored schedules take effect on the next attempt, not by mutating a running generation. The owner rechecks the pinned policy on provider return before registration; an in-flight provider call keeps its existing deadline. Registration is interrupted when closure is observed, without sending QUIT for an unregistered connection.
+
+While registered, the owner and upstream writer independently evaluate current civil time at turn boundaries and at one-second intervals. The writer also checks before starting each queued frame and during the write. On observing closure, it refuses queued writes and attempts the same generic QUIT as ordinary shutdown, with a two-second budget. If a write is in progress, the write is cancelled instead and no QUIT is appended to an uncertain partial frame. New generation-local commands are refused or cancelled during teardown; the owner joins local sessions and the upstream writer, discards generation queues without replay, and returns to idle admission. The same durable Network and provider scope remain available to reopen in the next permitted window. Always-on Networks have no scheduled polling timer or additional policy reads.
+
+Owner work already admitted (including a serialized store/controller operation) can delay joined teardown; this is not a hard civil-time disconnection guarantee. The writer fence is independent of those operations. A closing window is not a transport failure and does not itself invoke failure backoff; the ordinary reconnect budget still applies to the next admitted attempt. No schedule metadata is sent to the peer. Direct low-level owners built without a runtime controller retain their existing independent API contract; the standalone daemon constructs its owners through the controller.
 
 ## Generation-local controller cancellation
 
@@ -52,4 +56,4 @@ Bound downstream administrative commands are polled as one generation-local futu
 
 The controller checks a generation-scoped request's response channel before admission: an abandoned queued command is ignored. Once a request has begun its serialized controller mutation, it may complete even if its initiating session disappears; loss of its reply is not rollback or a reason to retry. External control handles retain their existing behavior. A bound client that deletes or replaces its own Network should expect its connection to close, not an acknowledgement that cannot be delivered after joined teardown.
 
-Registration reads the same bounded, typed action-set decoder directly from the private store, leaving mutation ownership with the controller. The controller signals and joins the owner without awaiting an additional stop-command acknowledgement. This is a lifecycle prerequisite only; running upstream activity windows still have connect-admission behavior until the next online-disconnect change is qualified.
+Registration reads the same bounded, typed action-set decoder directly from the private store, leaving mutation ownership with the controller. The controller signals and joins the owner without awaiting an additional stop-command acknowledgement. This allows the scheduled-close path to use the existing joined generation teardown without introducing a controller/owner await cycle.
