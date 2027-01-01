@@ -265,6 +265,61 @@ pub enum ControlRequest {
     Stop { reply: oneshot::Sender<()> },
 }
 
+impl ControlRequest {
+    fn response_abandoned(&self) -> bool {
+        match self {
+            Self::Status { reply, .. } => reply.is_closed(),
+            Self::Advertisement { reply, .. } => reply.is_closed(),
+            Self::Reconcile { reply, .. } => reply.is_closed(),
+            Self::Create { reply, .. } => reply.is_closed(),
+            Self::Change { reply, .. } => reply.is_closed(),
+            Self::Delete { reply, .. } => reply.is_closed(),
+            Self::ChannelPolicy { reply, .. } => reply.is_closed(),
+            Self::CreateNext { reply, .. } => reply.is_closed(),
+            Self::Record { reply, .. } => reply.is_closed(),
+            Self::PresencePolicy { reply, .. } => reply.is_closed(),
+            Self::Bind { reply, .. } => reply.is_closed(),
+            Self::Diagnostics { reply, .. } => reply.is_closed(),
+            Self::ExportConfig { reply, .. } => reply.is_closed(),
+            Self::ImportConfig { reply, .. } => reply.is_closed(),
+            Self::ActionSet { reply, .. } => reply.is_closed(),
+            Self::ActionSetPhase { reply, .. } => reply.is_closed(),
+            Self::ActionList { reply, .. } => reply.is_closed(),
+            Self::Stop { reply, .. } => reply.is_closed(),
+        }
+    }
+}
+
+struct QueuedControl {
+    request: ControlRequest,
+    generation_scoped: bool,
+}
+
+pub(crate) async fn load_registration_actions(store: &StoreHandle, network: NetworkId) -> Result<ActionSet, RuntimeError> {
+    let rows = store.load_registration_actions(network)
+        .await
+        .map_err(map_store)?;
+    let mut actions = Vec::with_capacity(rows.len());
+    for row in rows {
+        let kind = match row.kind {
+            i2pr_irc_store::RegistrationActionKind::Mode => crate::action::ActionKind::Mode,
+            i2pr_irc_store::RegistrationActionKind::Message => {
+                crate::action::ActionKind::Message
+            }
+        };
+        actions.push(
+            crate::action::RegistrationAction::from_parts(
+                kind,
+                row.target,
+                row.payload,
+                row.phase,
+            )
+            .map_err(|_| RuntimeError::InvalidConfig)?,
+        );
+    }
+    ActionSet::new(actions).map_err(|_| RuntimeError::InvalidConfig)
+}
+
 /// A fully registered local session being handed to a Network owner.
 ///
 /// Deliberately opaque here: the controller only forwards it, and the owner is the only
@@ -280,7 +335,8 @@ pub struct PreparedBinding {
 /// clones are two handles onto one controller, not two controllers.
 #[derive(Clone)]
 pub struct RuntimeControlHandle {
-    requests: mpsc::Sender<ControlRequest>,
+    requests: mpsc::Sender<QueuedControl>,
+    generation_scoped: bool,
     status: watch::Receiver<ControlSnapshot>,
     stop: watch::Sender<bool>,
 }
@@ -512,11 +568,20 @@ impl RuntimeControlHandle {
         *self.stop.borrow()
     }
 
+    pub(crate) fn for_generation(&self) -> Self {
+        let mut handle = self.clone();
+        handle.generation_scoped = true;
+        handle
+    }
+
     fn send(&self, request: ControlRequest) -> Result<(), RuntimeError> {
         // `try_send`, never `send`: a caller that cannot keep up is refused as
         // overload rather than parked in a queue this controller must also bound.
         self.requests
-            .try_send(request)
+            .try_send(QueuedControl {
+                request,
+                generation_scoped: self.generation_scoped,
+            })
             .map_err(|_| RuntimeError::QueueOverloaded)
     }
 }
@@ -556,7 +621,7 @@ pub struct RuntimeController<P: I2pStreamProvider + Send + Sync + 'static> {
     records: BTreeMap<NetworkId, NetworkRecord>,
     revision: u64,
     status: watch::Sender<ControlSnapshot>,
-    requests: mpsc::Receiver<ControlRequest>,
+    requests: mpsc::Receiver<QueuedControl>,
     stop: watch::Receiver<bool>,
     /// Set once shutdown is observed, so the loop reports it instead of draining.
     stopping: bool,
@@ -627,6 +692,7 @@ impl<P: I2pStreamProvider + Send + Sync + 'static> RuntimeController<P> {
         let (stop_tx, stop_rx) = watch::channel(false);
         let handle = RuntimeControlHandle {
             requests,
+            generation_scoped: false,
             status: status_rx,
             stop: stop_tx,
         };
@@ -673,8 +739,11 @@ impl<P: I2pStreamProvider + Send + Sync + 'static> RuntimeController<P> {
                     self.stopping = true;
                     break;
                 }
-                Some(request) = self.requests.recv() => {
-                    self.dispatch(request).await;
+                Some(queued) = self.requests.recv() => {
+                    if queued.generation_scoped && queued.request.response_abandoned() {
+                        continue;
+                    }
+                    self.dispatch(queued.request).await;
                     // Republished after every request, not only after a mutation, so a
                     // `subscribe_status` watcher learns about owner-side movement (a
                     // session attaching, a generation ending, an advertisement changing)
@@ -703,31 +772,7 @@ impl<P: I2pStreamProvider + Send + Sync + 'static> RuntimeController<P> {
     /// identifies on reconnect because it replayed the first of nine stored actions is
     /// worse than one that says nothing.
     async fn load_actions(&self, network: NetworkId) -> Result<ActionSet, RuntimeError> {
-        let rows = self
-            .catalog
-            .store()
-            .load_registration_actions(network)
-            .await
-            .map_err(map_store)?;
-        let mut actions = Vec::with_capacity(rows.len());
-        for row in rows {
-            let kind = match row.kind {
-                i2pr_irc_store::RegistrationActionKind::Mode => crate::action::ActionKind::Mode,
-                i2pr_irc_store::RegistrationActionKind::Message => {
-                    crate::action::ActionKind::Message
-                }
-            };
-            actions.push(
-                crate::action::RegistrationAction::from_parts(
-                    kind,
-                    row.target,
-                    row.payload,
-                    row.phase,
-                )
-                .map_err(|_| RuntimeError::InvalidConfig)?,
-            );
-        }
-        ActionSet::new(actions).map_err(|_| RuntimeError::InvalidConfig)
+        load_registration_actions(self.catalog.store(), network).await
     }
 
     /// Writes a Network's whole action list durably, reporting how many rows it stored.
@@ -934,11 +979,9 @@ impl<P: I2pStreamProvider + Send + Sync + 'static> RuntimeController<P> {
             return Ok(());
         };
         self.catalog.remove(network);
-        // The signal first: it cannot be refused, and the owner ends its generation
-        // and releases its sessions on seeing it. The command is then best-effort, so
-        // the owner also ends cleanly at its next select turn.
+        // The dedicated stop signal cannot be refused. A second command/reply
+        // would put a controller-to-owner await in front of the actual join.
         let _ = owner.stop.send(true);
-        let _ = owner.handle.stop().await;
         // The join is the point of this method. Returning before it completes would
         // leave the replacement owner racing the old one for the same NetworkId.
         match owner.join.await {
@@ -1477,5 +1520,65 @@ fn map_store(error: StoreError) -> RuntimeError {
         | Kind::EncryptionUnavailable
         | Kind::Open => RuntimeError::Stopped,
         Kind::Sqlite => RuntimeError::InvalidConfig,
+    }
+}
+
+#[cfg(test)]
+mod generation_scope_tests {
+    use super::*;
+    use i2pr_irc_core::{I2pEndpoint, VirtualWallClock};
+    use i2pr_irc_store::{Store, StorePath};
+    use i2pr_irc_testkit::FakeI2pStreamProvider;
+    use std::time::Duration;
+
+    fn record(network: NetworkId) -> NetworkRecord {
+        NetworkRecord {
+            network,
+            display_name: format!("fixture-{}", network.0),
+            endpoint: I2pEndpoint::parse("irc.example.i2p").unwrap(),
+            nick: "bot".into(),
+            username: "bot".into(),
+            realname: "bouncer".into(),
+            sasl: None,
+            desired_channels: Vec::new(),
+            auto_away: false,
+            keep_nick: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn abandoned_generation_request_is_not_applied_but_external_request_is() {
+        let store = Store::open(&StorePath::Memory).unwrap();
+        let handle = store.handle_clone();
+        let (controller, control) = RuntimeController::new(
+            FakeI2pStreamProvider::default(),
+            handle.clone(),
+        );
+        let mut controller = controller.with_activity_clock(Arc::new(VirtualWallClock::default()));
+        let (reply, abandoned) = oneshot::channel();
+        control.for_generation().send(ControlRequest::Create {
+            candidate: record(NetworkId(1)),
+            reply,
+        }).unwrap();
+        drop(abandoned);
+        let (reply, external) = oneshot::channel();
+        control.send(ControlRequest::Create {
+            candidate: record(NetworkId(2)),
+            reply,
+        }).unwrap();
+        drop(external);
+
+        let task = tokio::spawn(async move { controller.serve().await });
+        let snapshot = tokio::time::timeout(Duration::from_secs(10), control.status())
+            .await.unwrap().unwrap();
+        assert_eq!(snapshot.networks.len(), 1);
+        assert_eq!(snapshot.networks[0].network, NetworkId(2));
+        let rows = handle.load_networks().await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].network, NetworkId(2));
+        control.request_stop();
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await.unwrap().unwrap().unwrap();
+        store.shutdown().unwrap();
     }
 }
