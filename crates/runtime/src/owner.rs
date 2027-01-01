@@ -35,7 +35,8 @@ use crate::{
     state::{LineOutcome, NetworkState},
 };
 use i2pr_irc_core::{
-    ByteStream, ClientId, ConnectionGeneration, I2pStreamProvider, NetworkId, SessionId, WallClock,
+    ActivitySchedule, ByteStream, ClientId, ConnectionGeneration, I2pStreamProvider, NetworkId,
+    SessionId, WallClock,
 };
 use i2pr_irc_store::{
     BufferId, BufferKind, CommitState, HistoryEventId, NetworkRecord, StoreError, StoreHandle,
@@ -45,11 +46,11 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     future::Future,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 use tokio::{
-    io::AsyncReadExt,
+    io::{AsyncReadExt, AsyncWriteExt},
     sync::{mpsc, oneshot, watch},
     task::JoinSet,
     time::Instant,
@@ -1027,6 +1028,68 @@ impl ActivityAdmission {
 }
 
 const ACTIVITY_RECHECK_INTERVAL: Duration = Duration::from_secs(1);
+const ACTIVITY_CLOSE_DEADLINE: Duration = Duration::from_secs(2);
+const UPSTREAM_QUIT: &[u8] = b"QUIT :Bouncer shutting down\r\n";
+
+#[derive(Clone)]
+struct GenerationActivity {
+    network: NetworkId,
+    clock: Arc<dyn WallClock>,
+    schedule: ActivitySchedule,
+    closed: Arc<OnceLock<ActivityAdmission>>,
+}
+
+impl GenerationActivity {
+    fn admission(&self) -> ActivityAdmission {
+        if let Some(admission) = self.closed.get() {
+            return *admission;
+        }
+        let admission = match self.schedule.decision_at(self.network, self.clock.now()) {
+            Ok(decision) if decision.active => ActivityAdmission::Open,
+            Ok(_) => ActivityAdmission::Paused,
+            Err(_) => ActivityAdmission::Unavailable,
+        };
+        if admission != ActivityAdmission::Open {
+            return *self.closed.get_or_init(|| admission);
+        }
+        self.closed.get().copied().unwrap_or(admission)
+    }
+}
+
+fn closed_activity(activity: Option<&GenerationActivity>) -> Option<ActivityAdmission> {
+    activity
+        .map(GenerationActivity::admission)
+        .filter(|admission| *admission != ActivityAdmission::Open)
+}
+
+async fn wait_activity_closed(activity: Option<&GenerationActivity>) -> ActivityAdmission {
+    let Some(activity) = activity else {
+        return std::future::pending().await;
+    };
+    loop {
+        if let Some(admission) = closed_activity(Some(activity)) {
+            return admission;
+        }
+        tokio::time::sleep(ACTIVITY_RECHECK_INTERVAL).await;
+    }
+}
+
+async fn close_scheduled_writer<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    admission: ActivityAdmission,
+    can_send_quit: bool,
+) -> Result<Option<ActivityAdmission>, std::io::Error> {
+    // A cancelled write may have delivered part of a frame. Never append QUIT
+    // to that ambiguous prefix. Between frames, one generic QUIT is best effort.
+    let _ = tokio::time::timeout(ACTIVITY_CLOSE_DEADLINE, async {
+        if can_send_quit {
+            write_frame(writer, UPSTREAM_QUIT).await?;
+        }
+        writer.shutdown().await
+    })
+    .await;
+    Ok(Some(admission))
+}
 
 /// Owns one Network across connection generations and any number of local sessions.
 pub struct NetworkOwner<P> {
@@ -1318,18 +1381,32 @@ impl<P: I2pStreamProvider> NetworkOwner<P> {
         });
     }
 
-    async fn activity_admission(&self) -> ActivityAdmission {
+    async fn admitted_activity(&self) -> Result<Option<GenerationActivity>, ActivityAdmission> {
         let Some(clock) = &self.activity_clock else {
-            return ActivityAdmission::Open;
+            return Ok(None);
         };
         match self.store.load_activity_schedule(self.network).await {
-            Ok(None) => ActivityAdmission::Open,
-            Ok(Some(schedule)) => match schedule.decision_at(self.network, clock.now()) {
-                Ok(decision) if decision.active => ActivityAdmission::Open,
-                Ok(_) => ActivityAdmission::Paused,
-                Err(_) => ActivityAdmission::Unavailable,
-            },
-            Err(_) => ActivityAdmission::Unavailable,
+            Ok(None) => Ok(None),
+            Ok(Some(schedule)) => {
+                let activity = GenerationActivity {
+                    network: self.network,
+                    clock: clock.clone(),
+                    schedule,
+                    closed: Arc::new(OnceLock::new()),
+                };
+                match activity.admission() {
+                    ActivityAdmission::Open => Ok(Some(activity)),
+                    refusal => Err(refusal),
+                }
+            }
+            Err(_) => Err(ActivityAdmission::Unavailable),
+        }
+    }
+
+    async fn activity_admission(&self) -> ActivityAdmission {
+        match self.admitted_activity().await {
+            Ok(_) => ActivityAdmission::Open,
+            Err(refusal) => refusal,
         }
     }
 
@@ -1460,19 +1537,22 @@ impl<P: I2pStreamProvider> NetworkOwner<P> {
                 },
             };
             // A wait for the shared permit can extend beyond an activity boundary.
-            let admitted = tokio::select! {
+            let activity = tokio::select! {
                 biased;
                 _ = stopped(&mut stop) => {
                     self.set_phase(Phase::Stopped, Some(ConnectionGeneration(generation)));
                     return Ok(());
                 }
-                admission = self.activity_admission() => admission == ActivityAdmission::Open,
+                admission = self.admitted_activity() => admission,
             };
-            if !admitted {
-                drop(permit);
-                pending_attach.clear();
-                continue;
-            }
+            let activity = match activity {
+                Ok(activity) => activity,
+                Err(_) => {
+                    drop(permit);
+                    pending_attach.clear();
+                    continue;
+                }
+            };
             self.set_phase(Phase::Connecting, Some(ConnectionGeneration(generation)));
             let connection = tokio::select! {
                 biased;
@@ -1496,6 +1576,12 @@ impl<P: I2pStreamProvider> NetworkOwner<P> {
             drop(permit);
             let outcome = match connection {
                 Ok(upstream) => {
+                    if closed_activity(activity.as_ref()).is_some() {
+                        drop(upstream);
+                        pending_attach.clear();
+                        self.publish_resting_gauges();
+                        continue;
+                    }
                     self.set_phase(Phase::Registering, Some(ConnectionGeneration(generation)));
                     let online_started = Instant::now();
                     let result = self
@@ -1505,6 +1591,7 @@ impl<P: I2pStreamProvider> NetworkOwner<P> {
                             &mut commands,
                             &mut stop,
                             &mut pending_attach,
+                            activity,
                         )
                         .await;
                     if online_started.elapsed() >= Duration::from_secs(300) {
@@ -1533,6 +1620,15 @@ impl<P: I2pStreamProvider> NetworkOwner<P> {
             // queues and the ingest queue all died with it. The owner task itself did
             // not, so only the generation-scoped gauges fall to zero here.
             self.publish_resting_gauges();
+            if matches!(
+                outcome,
+                Err(RuntimeError::ActivityPaused | RuntimeError::ActivityUnavailable)
+            ) {
+                pending_attach.clear();
+                // A scheduled close is policy, not a connection failure. Re-enter
+                // durable admission rather than spending a retry or stopping the owner.
+                continue;
+            }
             // A registration rejection means the credentials or configuration were
             // refused. Retrying the identical request cannot succeed, and each attempt
             // would spend a permit the whole process shares, so the Network is marked
@@ -1572,6 +1668,7 @@ impl<P: I2pStreamProvider> NetworkOwner<P> {
         commands: &mut mpsc::Receiver<SupervisorCommand>,
         stop: &mut watch::Receiver<bool>,
         pending_attach: &mut Vec<(SessionId, ClientId, Box<dyn ByteStream>)>,
+        activity: Option<GenerationActivity>,
     ) -> Result<(), RuntimeError> {
         let (mut ur, mut uw) = tokio::io::split(upstream);
         // Desired intent is durable and restored here; observed state is always fresh.
@@ -1607,6 +1704,9 @@ impl<P: I2pStreamProvider> NetworkOwner<P> {
         let mut sasl_authenticated = self.context.record.sasl.is_none();
         let mut optional_decided = false;
         let mut used_fallback_nick = false;
+        if let Some(admission) = closed_activity(activity.as_ref()) {
+            return Err(admission.refusal());
+        }
         let registration = async {
             cap_state = RegistrationCapState::Negotiating;
             send(&mut uw, "CAP LS 302\r\n").await?;
@@ -1903,9 +2003,14 @@ impl<P: I2pStreamProvider> NetworkOwner<P> {
             Ok::<(), RuntimeError>(())
         };
         tokio::select! {
+            biased;
             _ = stopped(stop) => return Err(RuntimeError::Stopped),
+            admission = wait_activity_closed(activity.as_ref()) => return Err(admission.refusal()),
             result = tokio::time::timeout(REGISTRATION_TIMEOUT, registration) =>
                 result.unwrap_or(Err(RuntimeError::Timeout))?,
+        }
+        if let Some(admission) = closed_activity(activity.as_ref()) {
+            return Err(admission.refusal());
         }
         // The generation is online on its own: no local client is required.
         self.snapshot.send_modify(|snapshot| {
@@ -1928,21 +2033,42 @@ impl<P: I2pStreamProvider> NetworkOwner<P> {
         let (session_tx, mut session_rx) =
             mpsc::channel::<SessionEvent>(SESSION_EVENT_QUEUE_CAPACITY);
         let mut upstream_writer = JoinSet::new();
+        let (activity_close_tx, activity_close_rx) = oneshot::channel();
+        let mut activity_close_tx = Some(activity_close_tx);
         {
             let generation_fence = generation;
+            let writer_activity = activity.clone();
             upstream_writer.spawn(async move {
+                let closing = async {
+                    tokio::select! {
+                        biased;
+                        admission = activity_close_rx => admission.unwrap_or(ActivityAdmission::Unavailable),
+                        admission = wait_activity_closed(writer_activity.as_ref()) => admission,
+                    }
+                };
+                tokio::pin!(closing);
                 loop {
-                    let next = next_intent_frame(&mut control_rx, &mut normal_rx).await;
-                    match next {
-                        Some(Err(bytes)) => write_frame(&mut uw, &bytes).await?,
-                        Some(Ok(intent)) if intent.generation == generation_fence => {
-                            write_frame(&mut uw, &intent.wire).await?
-                        }
-                        // An intent stamped by an earlier generation is dropped rather
-                        // than written: replaying user traffic across a reconnect would
-                        // risk duplicating a message whose delivery is unknown.
+                    if let Some(admission) = closed_activity(writer_activity.as_ref()) {
+                        return close_scheduled_writer(&mut uw, admission, true).await;
+                    }
+                    let next = tokio::select! {
+                        biased;
+                        admission = &mut closing => return close_scheduled_writer(&mut uw, admission, true).await,
+                        next = next_intent_frame(&mut control_rx, &mut normal_rx) => next,
+                    };
+                    let bytes = match next {
+                        Some(Err(bytes)) => bytes,
+                        Some(Ok(intent)) if intent.generation == generation_fence => intent.wire,
                         Some(Ok(_)) => continue,
-                        None => return Ok::<(), std::io::Error>(()),
+                        None => return Ok(None),
+                    };
+                    if let Some(admission) = closed_activity(writer_activity.as_ref()) {
+                        return close_scheduled_writer(&mut uw, admission, true).await;
+                    }
+                    tokio::select! {
+                        biased;
+                        admission = &mut closing => return close_scheduled_writer(&mut uw, admission, false).await,
+                        result = write_frame(&mut uw, &bytes) => result?,
                     }
                 }
             });
@@ -2049,7 +2175,12 @@ impl<P: I2pStreamProvider> NetworkOwner<P> {
         let mut reconcile_tick = tokio::time::interval(DESIRED_RECONCILE_INTERVAL);
         reconcile_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut awaiting_pong: Option<(Instant, String)> = None;
+        let activity_closed = wait_activity_closed(activity.as_ref());
+        tokio::pin!(activity_closed);
         let outcome = loop {
+            if let Some(admission) = closed_activity(activity.as_ref()) {
+                break Err(admission.refusal());
+            }
             bound_control.start(self.control.as_ref(), &sessions, &state.nick);
             // Deferred desired membership is relieved at the top of every turn, not only
             // on the keepalive tick. A committed JOIN or PART is operator intent the
@@ -2073,6 +2204,7 @@ impl<P: I2pStreamProvider> NetworkOwner<P> {
             let has_active_control = bound_control.active.is_some();
             tokio::select! {
                 _ = stopped(stop) => break Ok(()),
+                admission = &mut activity_closed => break Err(admission.refusal()),
                 _ = bound_control.poll_active(), if has_active_control => {
                     bound_control.active = None;
                 }
@@ -2147,7 +2279,8 @@ impl<P: I2pStreamProvider> NetworkOwner<P> {
                 }
                 writer = writer_exit => {
                     match writer {
-                        Some(Ok(Ok(()))) => break Err(RuntimeError::Protocol),
+                        Some(Ok(Ok(Some(admission)))) => break Err(admission.refusal()),
+                        Some(Ok(Ok(None))) => break Err(RuntimeError::Protocol),
                         Some(Ok(Err(error))) => break Err(RuntimeError::Io(error)),
                         Some(Err(error)) => break Err(RuntimeError::Io(std::io::Error::other(error))),
                         None => break Err(RuntimeError::Protocol),
@@ -2544,8 +2677,29 @@ impl<P: I2pStreamProvider> NetworkOwner<P> {
             );
         };
 
+        // A peer EOF can race the writer's scheduled close. Keep an observed
+        // boundary sticky for this generation, including after a wall-clock jump.
+        let outcome = match (outcome, closed_activity(activity.as_ref())) {
+            (Err(_), Some(admission)) => Err(admission.refusal()),
+            (other, _) => other,
+        };
+
         // Deterministic teardown: every session and the writer are owned here, so no
         // client task can outlive the generation that created it.
+        let scheduled = match &outcome {
+            Err(RuntimeError::ActivityPaused) => Some(ActivityAdmission::Paused),
+            Err(RuntimeError::ActivityUnavailable) => Some(ActivityAdmission::Unavailable),
+            _ => None,
+        };
+        // Fence the writer before joining downstream sessions and dropping queues.
+        // A sender kept alive during ordinary shutdown preserves that path's behavior.
+        let activity_deadline = scheduled.map(|admission| {
+            self.set_phase(Phase::Stopping, Some(generation));
+            if let Some(sender) = activity_close_tx.take() {
+                let _ = sender.send(admission);
+            }
+            Instant::now() + ACTIVITY_CLOSE_DEADLINE
+        });
         drop(bound_control);
         let ending = std::mem::take(&mut sessions);
         for (_, session) in ending {
@@ -2554,9 +2708,8 @@ impl<P: I2pStreamProvider> NetworkOwner<P> {
         // The QUIT is queued before the senders are dropped, so the writer observes
         // it in order ahead of the channel-close that ends it.
         if matches!(outcome, Ok(())) {
-            // Explicit stop is the only local action that deliberately sends an
-            // upstream QUIT, and it is sent at most once.
-            let _ = control_tx.try_send(b"QUIT :Bouncer shutting down\r\n".to_vec());
+            // Ordinary stop preserves the existing generic QUIT path.
+            let _ = control_tx.try_send(UPSTREAM_QUIT.to_vec());
         }
         drop(control_tx);
         drop(normal_tx);
@@ -2569,6 +2722,12 @@ impl<P: I2pStreamProvider> NetworkOwner<P> {
                 Ok(())
             }
             Err(error) => {
+                if let Some(deadline) = activity_deadline {
+                    let _ = tokio::time::timeout_at(deadline, async {
+                        while upstream_writer.join_next().await.is_some() {}
+                    })
+                    .await;
+                }
                 upstream_writer.abort_all();
                 while upstream_writer.join_next().await.is_some() {}
                 Err(error)
