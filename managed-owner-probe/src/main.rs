@@ -122,7 +122,10 @@ fn bounded<T>(
         }
         let direction = state.pending.get().ok_or("missing readiness direction")?;
         let millis = u16::try_from(
-            deadline.saturating_duration_since(Instant::now()).as_millis().clamp(1, 20),
+            deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .clamp(1, 20),
         )?;
         let (fd, flags) = match direction {
             Direction::Read => (stdin.as_fd(), PollFlags::POLLIN),
@@ -171,15 +174,19 @@ impl Events {
     fn next(&mut self, state: &State, session: &mut App) -> Result<(), ProbeError> {
         match bounded(state, session.next_event())? {
             AppEvent::Data(frame) => {
-                let buffer = self.buffers.get_mut(&frame.stream_id).ok_or("unexpected data handle")?;
+                let buffer = self
+                    .buffers
+                    .get_mut(&frame.stream_id)
+                    .ok_or("unexpected data handle")?;
                 if buffer.len().saturating_add(frame.payload.len()) > MAX_LINE {
                     return Err("logical line bound".into());
                 }
                 buffer.extend_from_slice(&frame.payload);
             }
-            AppEvent::Control(HostToAppMessage::LocalServiceIncoming { service_id, stream_id })
-                if self.service == Some(service_id) && self.incoming.is_none() =>
-            {
+            AppEvent::Control(HostToAppMessage::LocalServiceIncoming {
+                service_id,
+                stream_id,
+            }) if self.service == Some(service_id) && self.incoming.is_none() => {
                 self.add(stream_id)?;
                 self.incoming = Some(stream_id);
             }
@@ -191,9 +198,17 @@ impl Events {
         Ok(())
     }
 
-    fn line(&mut self, state: &State, session: &mut App, stream: u32) -> Result<Vec<u8>, ProbeError> {
+    fn line(
+        &mut self,
+        state: &State,
+        session: &mut App,
+        stream: u32,
+    ) -> Result<Vec<u8>, ProbeError> {
         for _ in 0..MAX_EVENTS {
-            let pending = self.buffers.get_mut(&stream).ok_or("unknown logical handle")?;
+            let pending = self
+                .buffers
+                .get_mut(&stream)
+                .ok_or("unknown logical handle")?;
             if let Some(end) = pending.iter().position(|byte| *byte == b'\n') {
                 return Ok(pending.drain(..=end).collect());
             }
@@ -241,18 +256,28 @@ fn status(bytes: &[u8], verb: &str, response: &str) -> Result<String, ProbeError
         return Err("unexpected multi-line SAM response".into());
     }
     let mut words = line.split_ascii_whitespace();
-    if words.next() != Some(verb) || words.next() != Some(response) || token(line, "RESULT")? != "OK" {
+    if words.next() != Some(verb)
+        || words.next() != Some(response)
+        || token(line, "RESULT")? != "OK"
+    {
         return Err("private SAM response refused".into());
     }
     Ok(line.to_owned())
 }
 
-fn destination(state: &State, session: &mut App, events: &mut Events, stream: u32) -> Result<String, ProbeError> {
+fn destination(
+    state: &State,
+    session: &mut App,
+    events: &mut Events,
+    stream: u32,
+) -> Result<String, ProbeError> {
     bounded(state, session.send(stream, b"NAMING LOOKUP NAME=ME\n"))?;
     let line = status(&events.line(state, session, stream)?, "NAMING", "REPLY")?;
     let value = token(&line, "VALUE")?.trim_matches('"');
     if !(516..=MAX_LINE).contains(&value.len())
-        || !value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'~' | b'='))
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'~' | b'='))
     {
         return Err("invalid private destination shape".into());
     }
@@ -264,21 +289,38 @@ struct Scope {
     destination: String,
 }
 
-fn new_scope(state: &State, session: &mut App, events: &mut Events, network: NetworkId) -> Result<Scope, ProbeError> {
+fn new_scope(
+    state: &State,
+    session: &mut App,
+    events: &mut Events,
+    network: NetworkId,
+) -> Result<Scope, ProbeError> {
     let stream = bounded(state, session.open(AppService::Sam))?;
     events.add(stream)?;
-    bounded(state, session.send(stream, b"HELLO VERSION MIN=3.3 MAX=3.3\n"))?;
+    bounded(
+        state,
+        session.send(stream, b"HELLO VERSION MIN=3.3 MAX=3.3\n"),
+    )?;
     let hello = status(&events.line(state, session, stream)?, "HELLO", "REPLY")?;
     if token(&hello, "VERSION")? != "3.3" {
         return Err("unexpected private SAM version".into());
     }
-    let command = format!("SESSION CREATE STYLE=PRIMARY ID=irc-net-{} DESTINATION=TRANSIENT\n", network.0);
+    let command = format!(
+        "SESSION CREATE STYLE=PRIMARY ID=irc-net-{} DESTINATION=TRANSIENT\n",
+        network.0
+    );
     bounded(state, session.send(stream, command.as_bytes()))?;
     status(&events.line(state, session, stream)?, "SESSION", "STATUS")?;
-    let command = format!("SESSION ADD STYLE=STREAM ID=irc-stream-{} FROM_PORT=6667\n", network.0);
+    let command = format!(
+        "SESSION ADD STYLE=STREAM ID=irc-stream-{} FROM_PORT=6667\n",
+        network.0
+    );
     bounded(state, session.send(stream, command.as_bytes()))?;
     status(&events.line(state, session, stream)?, "SESSION", "STATUS")?;
-    Ok(Scope { stream, destination: destination(state, session, events, stream)? })
+    Ok(Scope {
+        stream,
+        destination: destination(state, session, events, stream)?,
+    })
 }
 
 fn exercise(app: AppId, instance: u128, transcript: &Path) -> Result<(), ProbeError> {
@@ -293,8 +335,14 @@ fn exercise(app: AppId, instance: u128, transcript: &Path) -> Result<(), ProbeEr
     let mut session = bounded(
         &state,
         Session::connect_with_minor(
-            Reader { fd: stdin, state: Rc::clone(&state) },
-            Writer { fd: stdout, state: Rc::clone(&state) },
+            Reader {
+                fd: stdin,
+                state: Rc::clone(&state),
+            },
+            Writer {
+                fd: stdout,
+                state: Rc::clone(&state),
+            },
             app,
             instance.to_string(),
             2,
@@ -303,34 +351,63 @@ fn exercise(app: AppId, instance: u128, transcript: &Path) -> Result<(), ProbeEr
     if session.capabilities().collect::<Vec<_>>() != [Capability::Sam, Capability::LocalService] {
         return Err("unexpected effective capabilities".into());
     }
-    for service in [AppService::I2cp, AppService::SamDatagram, AppService::ControlScoped] {
+    for service in [
+        AppService::I2cp,
+        AppService::SamDatagram,
+        AppService::ControlScoped,
+    ] {
         if !matches!(
-            bounded(&state, session.open(service)).err().and_then(|e| e.downcast::<Error>().ok()).as_deref(),
+            bounded(&state, session.open(service))
+                .err()
+                .and_then(|e| e.downcast::<Error>().ok())
+                .as_deref(),
             Some(Error::CapabilityDenied)
         ) {
             return Err("ungranted service opened".into());
         }
     }
-    note(transcript, "capabilities", serde_json::json!(["Sam","LocalService"]))?;
+    note(
+        transcript,
+        "capabilities",
+        serde_json::json!(["Sam", "LocalService"]),
+    )?;
     let mut events = Events::default();
     let mut scopes = BTreeMap::new();
     for network in [NetworkId(1), NetworkId(2)] {
-        scopes.insert(network, new_scope(&state, &mut session, &mut events, network)?);
+        scopes.insert(
+            network,
+            new_scope(&state, &mut session, &mut events, network)?,
+        );
     }
-    let first = scopes.remove(&NetworkId(1)).ok_or("first identity absent")?;
+    let first = scopes
+        .remove(&NetworkId(1))
+        .ok_or("first identity absent")?;
     let second = scopes.get(&NetworkId(2)).ok_or("second identity absent")?;
     if first.stream == second.stream || first.destination == second.destination {
         return Err("transient identity isolation failed".into());
     }
     note(transcript, "identities-distinct", serde_json::json!(true))?;
 
-    let (service, port) = bounded(&state, session.publish_local_service("irc-owner-probe".to_owned(), None))?;
+    let (service, port) = bounded(
+        &state,
+        session.publish_local_service("irc-owner-probe".to_owned(), None),
+    )?;
     events.service = Some(service);
-    note(transcript, "irc-listening", serde_json::json!({"port":port}))?;
+    note(
+        transcript,
+        "irc-listening",
+        serde_json::json!({"port":port}),
+    )?;
 
     events.close(&state, &mut session, first.stream)?;
     if !matches!(
-        bounded(&state, session.send(first.stream, b"NAMING LOOKUP NAME=ME\n")).err().and_then(|e| e.downcast::<Error>().ok()).as_deref(),
+        bounded(
+            &state,
+            session.send(first.stream, b"NAMING LOOKUP NAME=ME\n")
+        )
+        .err()
+        .and_then(|e| e.downcast::<Error>().ok())
+        .as_deref(),
         Some(Error::Closed)
     ) {
         return Err("released logical identity remained writable".into());
@@ -343,12 +420,20 @@ fn exercise(app: AppId, instance: u128, transcript: &Path) -> Result<(), ProbeEr
     let incoming = events.incoming(&state, &mut session)?;
     let line = events.line(&state, &mut session, incoming)?;
     let ping = i2pr_irc_wire::Message::parse(&line).map_err(|_| "invalid local IRC PING")?;
-    if ping.command != b"PING" || ping.params.as_slice() != [b"managed-owner-fixture".to_vec()]
-        || ping.prefix.is_some() || !ping.tags.is_empty()
+    if ping.command != b"PING"
+        || ping.params.as_slice() != [b"managed-owner-fixture".to_vec()]
+        || ping.prefix.is_some()
+        || !ping.tags.is_empty()
     {
         return Err("unexpected local IRC request".into());
     }
-    bounded(&state, session.send(incoming, b":bouncer PONG bouncer :managed-owner-fixture\r\n"))?;
+    bounded(
+        &state,
+        session.send(
+            incoming,
+            b":bouncer PONG bouncer :managed-owner-fixture\r\n",
+        ),
+    )?;
     events.close(&state, &mut session, incoming)?;
     if destination(&state, &mut session, &mut events, second.stream)? != second.destination {
         return Err("surviving identity changed after local detach".into());
@@ -358,7 +443,11 @@ fn exercise(app: AppId, instance: u128, transcript: &Path) -> Result<(), ProbeEr
     if !events.buffers.is_empty() || events.retired.len() != 3 {
         return Err("logical teardown incomplete".into());
     }
-    note(transcript, "owner-lifecycle", serde_json::json!({"local_pong":true,"closed":3,"unpublished":true,"sibling_after_detach":true}))?;
+    note(
+        transcript,
+        "owner-lifecycle",
+        serde_json::json!({"local_pong":true,"closed":3,"unpublished":true,"sibling_after_detach":true}),
+    )?;
     Ok(())
 }
 
