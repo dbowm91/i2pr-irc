@@ -327,6 +327,35 @@ async fn read_until<R: AsyncReadExt + Unpin>(stream: &mut R, needle: &[u8]) -> S
     }
 }
 
+/// Collects every named complete frame without assuming one read contains both queues.
+async fn read_until_all<R: AsyncReadExt + Unpin>(stream: &mut R, needles: &[&[u8]]) -> String {
+    tokio::time::timeout(CEILING, async {
+        let mut seen = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            let count = stream.read(&mut chunk).await.expect("scripted read");
+            assert!(
+                count > 0,
+                "stream closed before all required frames: {:?}",
+                seen
+            );
+            seen.extend_from_slice(&chunk[..count]);
+            assert!(
+                seen.len() <= 64 * 1024,
+                "registration output exceeded fixture bound"
+            );
+            if needles
+                .iter()
+                .all(|needle| seen.windows(needle.len()).any(|window| window == *needle))
+            {
+                return String::from_utf8_lossy(&seen).into_owned();
+            }
+        }
+    })
+    .await
+    .expect("all required registration frames arrive within the fixture deadline")
+}
+
 // ------------------------------------------------- controller ownership claims
 
 #[tokio::test]
@@ -805,7 +834,7 @@ async fn a_selected_client_is_bound_to_its_network() {
         }),
         SessionId(101),
     );
-    let welcome = client.register(b"001 bot").await;
+    let welcome = client.register(b"005 bot CLIENTTAGDENY=*").await;
     assert!(
         welcome.contains("005 bot CLIENTTAGDENY=*"),
         "a bound client receives the expected welcome burst: {welcome}"
@@ -1098,12 +1127,20 @@ async fn a_command_sent_in_the_same_read_as_registration_is_not_lost() {
         .run(stream)
         .await
     });
-    // One write carrying registration *and* a command that only makes sense afterwards.
-    // A decoder discarded at the registration boundary would drop the PING.
+    // One read may include registration and PING. The reader can answer PING before
+    // admission completes; control and normal projection frames use separate queues.
     end.write_all(b"NICK bot\r\nUSER user 0 * :client\r\nPING :keepalive\r\n")
         .await
         .expect("client sends registration and a command together");
-    let seen = read_until(&mut end, b"PONG bouncer :keepalive").await;
+    let seen = read_until_all(
+        &mut end,
+        &[
+            b":bouncer 001 bot :Welcome\r\n",
+            b":bouncer 005 bot CLIENTTAGDENY=* :are supported by this server\r\n",
+            b":bouncer PONG bouncer :keepalive\r\n",
+        ],
+    )
+    .await;
     assert!(
         seen.contains("001 bot"),
         "the bound client received its projection: {seen}"
@@ -1111,6 +1148,16 @@ async fn a_command_sent_in_the_same_read_as_registration_is_not_lost() {
     assert!(
         seen.contains("PONG bouncer :keepalive"),
         "a post-registration command from the same read is answered, not lost: {seen}"
+    );
+    assert_eq!(seen.matches(":bouncer 001 bot :Welcome\r\n").count(), 1);
+    assert_eq!(
+        seen.matches(":bouncer PONG bouncer :keepalive\r\n").count(),
+        1
+    );
+    assert_eq!(seen.matches("005 bot CLIENTTAGDENY=*").count(), 1);
+    assert!(
+        seen.find("001 bot").unwrap() < seen.find("005 bot CLIENTTAGDENY=*").unwrap(),
+        "welcome precedes the rest of the normal projection: {seen}"
     );
     assert_eq!(
         outcome.await.expect("admission task joins"),
@@ -1140,7 +1187,7 @@ async fn the_legacy_direct_attach_path_projects_the_same_welcome_burst() {
         }),
         SessionId(1101),
     );
-    let through_admission = direct.register(b"001 bot").await;
+    let through_admission = direct.register(b"005 bot CLIENTTAGDENY=*").await;
     let admission_outcome = direct.outcome().await;
     assert_eq!(
         admission_outcome,
@@ -1159,7 +1206,7 @@ async fn the_legacy_direct_attach_path_projects_the_same_welcome_burst() {
         }),
         SessionId(1102),
     );
-    let second = again.register(b"001 bot").await;
+    let second = again.register(b"005 bot CLIENTTAGDENY=*").await;
     for frame in ["001 bot", "005 bot CLIENTTAGDENY=*"] {
         assert!(
             through_admission.contains(frame),

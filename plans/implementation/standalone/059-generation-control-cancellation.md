@@ -29,3 +29,17 @@ unchanged. The controller signals stop then joins before provider release.
 
 Actual scheduled online disconnect remains separate. No external traffic,
 new transport grants, or history availability guarantee.
+
+## Admission fixture ordering
+
+The existing admission reader, session writer and normal projection are
+unchanged from the preceding main tree. Registration drains already-decoded
+CAP and pre-away commands before transfer; PING can be answered during
+registration, and its PONG uses the priority control queue, independently
+of the normal projection. The same-read test must observe both full frames
+rather than assume the first read containing PONG also contains welcome.
+It retains the bound outcome and checks exactly one observed welcome and
+PONG plus welcome before the normal 005 frame. Other welcome-burst tests
+now wait for the 005 frame they already asserted, not an earlier frame.
+The ordinary pipelined application-command registration boundary remains
+separate work; this change does not claim a resolution of that behavior.
