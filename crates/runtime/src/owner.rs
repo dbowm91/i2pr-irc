@@ -4774,8 +4774,10 @@ mod generation_control_tests {
 
     #[test]
     fn bound_control_queue_counts_active_and_discards_detached_session_intents() {
-        let mut control = GenerationControl::default();
-        control.active = Some((SessionId(1), Box::pin(std::future::pending())));
+        let mut control = GenerationControl {
+            active: Some((SessionId(1), Box::pin(std::future::pending()))),
+            ..Default::default()
+        };
         for _ in 1..SESSION_EVENT_QUEUE_CAPACITY {
             assert!(control.enqueue(SessionId(1), b"control".to_vec()));
         }
