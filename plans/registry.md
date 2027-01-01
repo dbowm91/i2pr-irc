@@ -48,6 +48,7 @@ Plans 050-053 are closed with evidence at `plans/closure/standalone/`. The daemo
 | 056 — Contiguous legacy live-write receipts | active | correctness + qualification | plans/implementation/standalone/056-legacy-live-receipts.md |
 | 057 — Per-Network activity-window foundation | active | domain + durable configuration | plans/implementation/standalone/057-activity-window-foundation.md |
 | 058 — Per-Network activity connect admission | active | runtime + qualification | plans/implementation/standalone/058-activity-connect-admission.md |
+| 059 — Generation-local control cancellation | active | runtime + qualification | plans/implementation/standalone/059-generation-control-cancellation.md |
 
 Plan 056 qualifies contiguous legacy live-write receipts; Plan 057 scopes the per-identity activity-window model and store. Plan 058 admits new attempts according to the stored policy without scheduling online disconnection. No M010 live product-path closure is claimed.
 

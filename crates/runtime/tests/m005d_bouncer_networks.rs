@@ -114,12 +114,23 @@ impl Runtime {
 
     /// Builds a runtime over an already-open store, so a restart test can reuse it.
     async fn start_with(store: Store, handle: StoreHandle) -> Self {
+        Self::start_with_clock(store, handle, None).await
+    }
+
+    async fn start_with_clock(
+        store: Store,
+        handle: StoreHandle,
+        clock: Option<Arc<dyn i2pr_irc_core::WallClock>>,
+    ) -> Self {
         let provider = Provider::new();
         let (mut controller, control) = RuntimeController::with_durable(
             provider.clone(),
             handle.clone(),
             Arc::new(handle.clone()),
         );
+        if let Some(clock) = clock {
+            controller = controller.with_activity_clock(clock);
+        }
         let task = tokio::spawn(async move { controller.serve().await });
         wait_for(&control, |_| true).await;
         Self {
@@ -1209,4 +1220,78 @@ async fn a_capability_is_required_before_the_control_plane_answers() {
         client.since(mark)
     );
     runtime.stop().await;
+}
+
+#[tokio::test]
+async fn bound_session_can_reconcile_its_own_channel_and_delete_its_own_owner() {
+    let (store, handle) = store();
+    let clock = i2pr_irc_core::VirtualWallClock::default();
+    let mut runtime = Runtime::start_with_clock(store, handle, Some(Arc::new(clock))).await;
+    runtime.bring_online(1, vec![("#room", false)]).await;
+    runtime.bring_online(2, Vec::new()).await;
+    let mut bound = register_bound(&runtime, NetworkId(1), SessionId(204)).await;
+    bound
+        .send("PRIVMSG BouncerServ :channel detach 1 #room\r\n")
+        .await;
+    bound.until("Detached channel").await;
+    assert!(runtime.durable().await[0].desired_channels[0].detached);
+    bound
+        .send("PRIVMSG BouncerServ :channel attach 1 #room\r\n")
+        .await;
+    bound.until("Attached channel").await;
+    assert!(!runtime.durable().await[0].desired_channels[0].detached);
+
+    bound.send("BOUNCER DELNETWORK 1\r\n").await;
+    tokio::time::timeout(CEILING, async {
+        loop {
+            if runtime
+                .durable()
+                .await
+                .iter()
+                .all(|record| record.network != NetworkId(1))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("bound self-deletion joins the owner and removes the durable record");
+    let snapshot = tokio::time::timeout(CEILING, runtime.control.status())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot.networks.len(), 1);
+    assert_eq!(snapshot.networks[0].network, NetworkId(2));
+    assert!(snapshot.networks[0].live);
+    read_until(
+        &mut runtime.upstreams[0],
+        b"QUIT :Bouncer shutting down\r\n",
+    )
+    .await;
+
+    tokio::time::timeout(CEILING, async {
+        let mut discarded = 0usize;
+        let mut bytes = [0u8; 1024];
+        loop {
+            let count = bound.end.read(&mut bytes).await.unwrap();
+            if count == 0 {
+                break;
+            }
+            discarded += count;
+            assert!(discarded <= 64 * 1024);
+        }
+    })
+    .await
+    .expect("deleted owner's local client closes");
+    assert_eq!(
+        bound.finish().await,
+        AdmissionOutcome::Bound {
+            network: NetworkId(1),
+            session: SessionId(204),
+        }
+    );
+    tokio::time::timeout(CEILING, runtime.stop())
+        .await
+        .expect("remaining owner joins");
 }

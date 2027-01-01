@@ -43,6 +43,8 @@ use i2pr_irc_store::{
 use i2pr_irc_wire::{LineDecoder, Message, TagDirection};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
+    future::Future,
+    pin::Pin,
     sync::Arc,
     time::Duration,
 };
@@ -53,6 +55,72 @@ use tokio::{
     time::Instant,
 };
 use zeroize::Zeroizing;
+
+type ControlFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// A single polled control conversation per generation, with a bounded FIFO.
+/// It owns no task, upstream stream, or durable mutation authority.
+#[derive(Default)]
+struct GenerationControl {
+    pending: VecDeque<(SessionId, Vec<u8>)>,
+    active: Option<(SessionId, ControlFuture)>,
+}
+
+impl GenerationControl {
+    fn enqueue(&mut self, session: SessionId, wire: Vec<u8>) -> bool {
+        if self.pending.len() + usize::from(self.active.is_some()) >= SESSION_EVENT_QUEUE_CAPACITY {
+            return false;
+        }
+        self.pending.push_back((session, wire));
+        true
+    }
+
+    fn start(
+        &mut self,
+        control: Option<&crate::controller::RuntimeControlHandle>,
+        sessions: &BTreeMap<SessionId, SessionTask>,
+        nick: &str,
+    ) {
+        self.pending
+            .retain(|(session, _)| sessions.contains_key(session));
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|(session, _)| !sessions.contains_key(session))
+        {
+            self.active = None;
+        }
+        if self.active.is_some() {
+            return;
+        }
+        let Some((session, wire)) = self.pending.pop_front() else {
+            return;
+        };
+        let (Some(control), Some(task)) = (control, sessions.get(&session)) else {
+            return;
+        };
+        let handle = task.handle().clone();
+        let mut surface = crate::control_session::ControlSurface::new(
+            control.for_generation(),
+            handle,
+            nick.to_owned(),
+        );
+        self.active = Some((
+            session,
+            Box::pin(async move {
+                surface.send_initial_batch().await;
+                surface.dispatch(&wire).await;
+                surface.publish_changes().await;
+            }),
+        ));
+    }
+
+    async fn poll_active(&mut self) {
+        if let Some((_, future)) = self.active.as_mut() {
+            future.await;
+        }
+    }
+}
 
 /// Ceiling on simultaneous sessions for one Network. A full map refuses new
 /// attachments explicitly instead of growing the owner's state without limit.
@@ -1922,6 +1990,7 @@ impl<P: I2pStreamProvider> NetworkOwner<P> {
         // id from an earlier connection must not be referencable by a client that
         // reconnects and asks the same question again.
         let mut search_batch: u64 = 1;
+        let mut bound_control = GenerationControl::default();
         // Desired membership this generation could not hand to the upstream queue.
         // Generation-local like every other piece of live bookkeeping: a new
         // generation rebuilds desired membership from durable storage anyway.
@@ -1981,6 +2050,7 @@ impl<P: I2pStreamProvider> NetworkOwner<P> {
         reconcile_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut awaiting_pong: Option<(Instant, String)> = None;
         let outcome = loop {
+            bound_control.start(self.control.as_ref(), &sessions, &state.nick);
             // Deferred desired membership is relieved at the top of every turn, not only
             // on the keepalive tick. A committed JOIN or PART is operator intent the
             // bouncer has already promised to store, so it converges as soon as the
@@ -2000,8 +2070,12 @@ impl<P: I2pStreamProvider> NetworkOwner<P> {
             let upstream_read = ur.read(&mut ubuf);
             let session_event = session_rx.recv();
             let writer_exit = upstream_writer.join_next();
+            let has_active_control = bound_control.active.is_some();
             tokio::select! {
                 _ = stopped(stop) => break Ok(()),
+                _ = bound_control.poll_active(), if has_active_control => {
+                    bound_control.active = None;
+                }
                 command = attach => {
                     if let Some(command) = command {
                         drain_live_receipts(&mut journal, &mut live_receipts);
@@ -2048,6 +2122,7 @@ impl<P: I2pStreamProvider> NetworkOwner<P> {
                         &mut presence,
                         &mut presence_of,
                         &mut reclaim_attempt,
+                        &mut bound_control,
                     )
                     .await
                     {
@@ -2471,6 +2546,7 @@ impl<P: I2pStreamProvider> NetworkOwner<P> {
 
         // Deterministic teardown: every session and the writer are owned here, so no
         // client task can outlive the generation that created it.
+        drop(bound_control);
         let ending = std::mem::take(&mut sessions);
         for (_, session) in ending {
             session.shutdown().await;
@@ -3007,6 +3083,7 @@ impl<P: I2pStreamProvider> NetworkOwner<P> {
         presence: &mut PresenceState,
         presence_of: &mut BTreeMap<SessionId, SessionPresence>,
         reclaim_attempt: &mut Option<ReclaimAttempt>,
+        bound_control: &mut GenerationControl,
     ) -> Result<(), RuntimeError> {
         match event {
             SessionEvent::Ended {
@@ -3042,27 +3119,21 @@ impl<P: I2pStreamProvider> NetworkOwner<P> {
                     // goes to the controller's bounded queue; the owner performs it
                     // nowhere and owns nothing of it.
                     SessionIntent::Control { wire } => {
-                        let Some(control) = self.control.clone() else {
+                        if self.control.is_none() {
                             self.notice_session(
                                 sessions,
                                 Some(session),
                                 BOUNCER_PREFIX,
                                 "this bouncer has no process control plane",
                             );
-                            return Ok(());
-                        };
-                        let handle = match sessions.get(&session) {
-                            Some(task) => task.handle().clone(),
-                            // The session ended between the intent and here. Dropping the
-                            // request is correct: there is nobody left to answer.
-                            None => return Ok(()),
-                        };
-                        let nick = state.nick.clone();
-                        let mut surface =
-                            crate::control_session::ControlSurface::new(control, handle, nick);
-                        surface.send_initial_batch().await;
-                        surface.dispatch(&wire).await;
-                        surface.publish_changes().await;
+                        } else if !bound_control.enqueue(session, wire) {
+                            self.notice_session(
+                                sessions,
+                                Some(session),
+                                BOUNCER_PREFIX,
+                                "bouncer control queue is full",
+                            );
+                        }
                     }
                     SessionIntent::RequestProjection => {
                         if let Some(task) = sessions.get(&session) {
@@ -3480,13 +3551,12 @@ impl<P: I2pStreamProvider> NetworkOwner<P> {
         // A bouncer with no control plane still registers and still joins; it simply has no
         // way to read what the Operator asked for. Pretending otherwise would be a lie the
         // Operator could only detect by noticing their identify line stopped.
-        let Some(control) = self.control.as_ref() else {
+        if self.control.is_none() {
             return crate::action::ActionSet::default();
-        };
-        let Ok(actions) = control.action_list(self.context.network).await else {
-            return crate::action::ActionSet::default();
-        };
-        actions
+        }
+        crate::controller::load_registration_actions(&self.store, self.context.network)
+            .await
+            .unwrap_or_default()
     }
 
     /// Evaluates presence and returns the upstream `AWAY` frame a transition requires.
@@ -4695,5 +4765,26 @@ mod tests {
             rx.try_recv().is_err(),
             "reconciliation emits nothing beyond the deferred membership intents"
         );
+    }
+}
+
+#[cfg(test)]
+mod generation_control_tests {
+    use super::*;
+
+    #[test]
+    fn bound_control_queue_counts_active_and_discards_detached_session_intents() {
+        let mut control = GenerationControl {
+            active: Some((SessionId(1), Box::pin(std::future::pending()))),
+            ..Default::default()
+        };
+        for _ in 1..SESSION_EVENT_QUEUE_CAPACITY {
+            assert!(control.enqueue(SessionId(1), b"control".to_vec()));
+        }
+        assert!(!control.enqueue(SessionId(2), b"overflow".to_vec()));
+        control.start(None, &BTreeMap::new(), "bot");
+        assert!(control.active.is_none());
+        assert!(control.pending.is_empty());
+        assert!(control.enqueue(SessionId(2), b"fresh".to_vec()));
     }
 }
