@@ -23,7 +23,7 @@ Research lives under plans/research/. Subsystem roadmaps live under plans/subsys
 ### Implemented core/runtime
 
 - Durable multi-Network, multi-client bouncer engine with one live owner per Network, bounded queues/timers/collections, and no replay of non-idempotent commands across ambiguous disconnects.
-- IRC/IRCv3 compatibility across modern, partial, and legacy no-CAP/no-SASL servers (M006): explicit no-CAP registration, fail-closed configured SASL, and mediated account-tag/invite-notify without synthesized state.
+- IRC/IRCv3 compatibility across modern, partial, and legacy no-CAP/no-SASL servers (M006): explicit no-CAP registration, fail-closed configured SASL, and mediated account-tag/invite-notify without synthesized state. Single-target INVITE and KICK relay through the authenticated, bound Network and are not automatically replayed after disconnect; the upstream server decides channel authorization.
 - Reconnect, preferred-nick reclaim, phased service actions, and multi-client identity resilience under degraded connectivity, qualified with external Eggchaos campaigns (M007).
 - SAM provider for standalone-router integration (R001, closed for this repository): an owned SAM 3.1 client behind `I2pStreamProvider` giving each Network one long-lived transient router-side identity over a loopback bridge only. Corrective 033 qualified exact bidirectional application bytes against i2pd 2.61.0 through a real inbound `STREAM ACCEPT`; broad multi-router SAM conformance is delegated to the dedicated SAM library project. See `plans/closure/router-integration/033-status.md` and `architecture/sam-adapter.md`.
 - Optional whole-database SQLCipher encrypted Store under one injected process-level key, with source-preserving migration and rotation (M008).
