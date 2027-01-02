@@ -14,10 +14,7 @@ use i2pr_irc_core::{ActivitySchedule, BufferId, ClientId, HistoryEventId, Networ
 use i2pr_irc_wire::IrcTimestamp;
 use rusqlite::Connection;
 use std::{
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Condvar, Mutex},
     thread::JoinHandle,
 };
 use tokio::sync::{mpsc, oneshot};
@@ -217,7 +214,8 @@ type Reply<T> = oneshot::Sender<T>;
 
 struct Shared {
     health: Mutex<StoreHealth>,
-    closing: AtomicBool,
+    closing: Mutex<bool>,
+    ready: Condvar,
     /// Test-only: an artificial per-request delay, used to simulate a slow or
     /// stalling disk so liveness under storage pressure can be qualified.
     ///
@@ -251,13 +249,8 @@ impl StoreHandle {
         &self,
         build: impl FnOnce(Reply<Result<T, StoreError>>) -> Request,
     ) -> Result<T, StoreError> {
-        if self.shared.closing.load(Ordering::Acquire) {
-            return Err(StoreError::new(StoreErrorKind::Stopped));
-        }
         let (reply, response) = oneshot::channel();
-        self.sender
-            .try_send(build(reply))
-            .map_err(|_| StoreError::new(StoreErrorKind::QueueOverloaded))?;
+        self.enqueue(build(reply))?;
         match response.await {
             Ok(value) => value,
             // The worker ended without answering. A mutation's commit state is
@@ -267,6 +260,22 @@ impl StoreHandle {
                 CommitState::Unknown,
             )),
         }
+    }
+
+    fn enqueue(&self, request: Request) -> Result<(), StoreError> {
+        let closing = self
+            .shared
+            .closing
+            .lock()
+            .expect("store admission lock poisoned");
+        if *closing {
+            return Err(StoreError::new(StoreErrorKind::Stopped));
+        }
+        self.sender
+            .try_send(request)
+            .map_err(|_| StoreError::new(StoreErrorKind::QueueOverloaded))?;
+        self.shared.ready.notify_one();
+        Ok(())
     }
 
     pub async fn load_networks(&self) -> Result<Vec<NetworkRecord>, StoreError> {
@@ -516,18 +525,13 @@ impl StoreHandle {
         buffer: BufferId,
         to: HistoryEventId,
     ) -> Result<oneshot::Receiver<Result<bool, StoreError>>, StoreError> {
-        if self.shared.closing.load(Ordering::Acquire) {
-            return Err(StoreError::new(StoreErrorKind::Stopped));
-        }
         let (reply, response) = oneshot::channel();
-        self.sender
-            .try_send(Request::AdvanceCursorIfNext {
-                client,
-                buffer,
-                to,
-                reply,
-            })
-            .map_err(|_| StoreError::new(StoreErrorKind::QueueOverloaded))?;
+        self.enqueue(Request::AdvanceCursorIfNext {
+            client,
+            buffer,
+            to,
+            reply,
+        })?;
         Ok(response)
     }
     pub async fn get_read_marker(
@@ -582,7 +586,6 @@ impl StoreHandle {
 /// Owns the worker thread and the database it opens.
 pub struct Store {
     handle: StoreHandle,
-    shutdown: Option<std::sync::mpsc::SyncSender<()>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -650,26 +653,22 @@ impl Store {
         schema::open_and_migrate(&connection, busy_timeout_ms)?;
         let shared = Arc::new(Shared {
             health: Mutex::new(StoreHealth::Ready),
-            closing: AtomicBool::new(false),
+            closing: Mutex::new(false),
+            ready: Condvar::new(),
             stall: Mutex::new(stall),
         });
         let (sender, mut receiver) = mpsc::channel::<Request>(STORE_QUEUE_CAPACITY);
-        // A dedicated capacity-1 wakeup channel guarantees shutdown can always reach
-        // the worker, even while the bounded request queue is full or other handle
-        // clones are still alive.
-        let (shutdown_tx, shutdown_rx) = std::sync::mpsc::sync_channel(1);
         let worker = {
             let shared = shared.clone();
             std::thread::Builder::new()
                 .name("i2pr-irc-store".to_owned())
                 .spawn(move || {
-                    run_worker(&mut connection, &mut receiver, shutdown_rx, &shared);
+                    run_worker(&mut connection, &mut receiver, &shared);
                 })
                 .map_err(|_| StoreError::new(StoreErrorKind::Open))?
         };
         Ok(Self {
             handle: StoreHandle { sender, shared },
-            shutdown: Some(shutdown_tx),
             worker: Some(worker),
         })
     }
@@ -691,11 +690,16 @@ impl Store {
     }
 
     fn close(&mut self) -> Result<(), StoreError> {
-        self.handle.shared.closing.store(true, Ordering::Release);
-        // New requests are refused from here on. The wakeup tells the worker to
-        // finish whatever it is already running, answer everything queued ahead of
-        // the stop, and exit, so no committed work is lost and none outlives it.
-        let _ = self.shutdown.take().map(|sender| sender.try_send(()));
+        {
+            let mut closing = self
+                .handle
+                .shared
+                .closing
+                .lock()
+                .expect("store admission lock poisoned");
+            *closing = true;
+            self.handle.shared.ready.notify_one();
+        }
         if let Some(worker) = self.worker.take() {
             worker
                 .join()
@@ -711,57 +715,41 @@ impl Drop for Store {
     }
 }
 
-/// Longest the worker parks before rechecking the shutdown wakeup.
-///
-/// The request queue cannot itself signal shutdown: it stays connected while other
-/// `StoreHandle` clones exist, and a parked receive would never observe the stop. The
-/// bounded park is therefore what guarantees `Store::close` can always join this
-/// thread, at the cost of a small bounded shutdown latency.
-const WORKER_PARK: std::time::Duration = std::time::Duration::from_millis(25);
-
 /// The single owner of the connection. It never leaves this loop.
 fn run_worker(
     connection: &mut Connection,
     receiver: &mut mpsc::Receiver<Request>,
-    shutdown: std::sync::mpsc::Receiver<()>,
     shared: &Shared,
 ) {
-    // Requests are taken with a blocking receive so the owned thread parks without a
-    // reactor and no SQLite call ever runs on a Tokio worker.
-    let stopping = false;
     loop {
-        let request = match receiver.try_recv() {
-            Ok(request) => request,
-            Err(mpsc::error::TryRecvError::Empty) => {
-                if stopping {
-                    break;
-                }
-                match shutdown.recv_timeout(WORKER_PARK) {
-                    Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+        let request = {
+            // The predicate and admission share a short lock, so a request cannot
+            // arrive between observing an empty queue and sleeping or closing.
+            let mut closing = shared
+                .closing
+                .lock()
+                .expect("store admission lock poisoned");
+            loop {
+                match receiver.try_recv() {
+                    Ok(request) => break Some(request),
+                    Err(mpsc::error::TryRecvError::Empty) if !*closing => {
+                        closing = shared
+                            .ready
+                            .wait(closing)
+                            .expect("store admission lock poisoned");
+                    }
+                    Err(_) => break None,
                 }
             }
-            Err(mpsc::error::TryRecvError::Disconnected) => break,
         };
-        // A stop signal that arrived while the queue was busy is honored before the
-        // next receive, so a shutdown can never wait on an idle queue.
-        if stopping || shutdown.try_recv().is_ok() {
-            // Answer everything already accepted before stopping, so a stop never
-            // silently discards work the caller was told was queued.
-            while let Ok(queued) = receiver.try_recv() {
-                execute(connection, queued);
-            }
-            break;
-        }
-        // A test-only stall simulates a slow disk. It is applied after a request has
-        // actually been received, so it slows real work rather than parking the
-        // worker in a way a shutdown could not interrupt.
-        if let Some(stall) = *shared.stall.lock().expect("stall lock poisoned") {
-            let _ = shutdown.try_recv();
+        let Some(request) = request else { break };
+        // The worker executes every accepted request, including a request already
+        // removed from the queue when shutdown begins. No database call holds
+        // the admission lock.
+        let stall = *shared.stall.lock().expect("stall lock poisoned");
+        if let Some(stall) = stall {
             std::thread::sleep(stall);
         }
-        // A canceled caller, a typed storage error, and an overload rejection are
-        // ordinary outcomes: none of them may look like a dead store.
         execute(connection, request);
     }
     shared.set_health(StoreHealth::Stopped);
@@ -923,5 +911,76 @@ fn execute(connection: &mut Connection, request: Request) {
         Request::Flush(reply) => {
             let _ = reply.send(Ok(()));
         }
+    }
+}
+
+#[cfg(test)]
+mod ingress_tests {
+    use super::*;
+    use std::{
+        future::Future,
+        task::{Context, Poll, Waker},
+        time::{Duration, Instant},
+    };
+
+    #[tokio::test]
+    async fn the_ingress_queue_is_bounded_and_overload_is_typed() {
+        let store = Store::open(&StorePath::Memory).expect("store opens");
+        let handle = store.handle_clone();
+        assert_eq!(handle.queue_capacity(), STORE_QUEUE_CAPACITY);
+        let (first, accepted, flush) = {
+            // Hold the existing fixture stall lock across admission, not a timed
+            // race against the worker. It cannot execute the first request yet.
+            let _gate = handle.shared.stall.lock().expect("stall lock");
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut first = Box::pin(handle.health());
+            assert!(first.as_mut().poll(&mut cx).is_pending());
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while handle.queue_capacity() != STORE_QUEUE_CAPACITY {
+                assert!(
+                    Instant::now() < deadline,
+                    "worker did not dequeue first request"
+                );
+                std::thread::yield_now();
+            }
+            let mut accepted = Vec::with_capacity(STORE_QUEUE_CAPACITY - 1);
+            for _ in 0..STORE_QUEUE_CAPACITY - 1 {
+                let mut request = Box::pin(handle.health());
+                assert!(request.as_mut().poll(&mut cx).is_pending());
+                accepted.push(request);
+            }
+            // The final slot is a FIFO barrier behind all earlier health requests.
+            let mut flush = Box::pin(handle.flush());
+            assert!(flush.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(handle.queue_capacity(), 0);
+            let mut refused = Box::pin(handle.health());
+            match refused.as_mut().poll(&mut cx) {
+                Poll::Ready(Err(error)) => {
+                    assert_eq!(*error.kind(), StoreErrorKind::QueueOverloaded)
+                }
+                _ => panic!("a full queue must refuse without waiting"),
+            }
+            (first, accepted, flush)
+        };
+
+        flush.await.expect("flush drains every queued request");
+        // A barrier receipt proves each preceding reply is already ready; disable
+        // cooperative poll deferral solely for this readiness observation.
+        tokio::task::unconstrained(async {
+            let mut cx = Context::from_waker(Waker::noop());
+            for mut request in std::iter::once(first).chain(accepted) {
+                assert!(
+                    matches!(
+                        request.as_mut().poll(&mut cx),
+                        Poll::Ready(Ok(StoreHealth::Ready))
+                    ),
+                    "flush must follow every accepted reply"
+                );
+            }
+        })
+        .await;
+        assert_eq!(handle.queue_capacity(), STORE_QUEUE_CAPACITY);
+        assert_eq!(handle.health().await.expect("ready"), StoreHealth::Ready);
+        store.shutdown().expect("store shuts down");
     }
 }

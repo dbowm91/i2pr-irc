@@ -570,6 +570,15 @@ async fn a_search_with_no_matches_is_a_complete_empty_batch() {
 async fn a_client_that_did_not_negotiate_search_is_refused_rather_than_answered() {
     let mut runtime = Runtime::start().await;
     let peer = runtime.bring_online(1, &["#room"]).await;
+    let mut client = register(&runtime, NetworkId(1), SessionId(1), "").await;
+    wait_for(&runtime.control, |snapshot| {
+        snapshot
+            .networks
+            .iter()
+            .any(|entry| entry.network == NetworkId(1) && entry.attached_sessions == 1)
+    })
+    .await;
+    let live_mark = client.mark();
     runtime
         .say(
             peer,
@@ -582,10 +591,14 @@ async fn a_client_that_did_not_negotiate_search_is_refused_rather_than_answered(
 
     wait_for_history(&runtime.store.1, NetworkId(1), "#room", 1).await;
 
-    let mut client = register(&runtime, NetworkId(1), SessionId(1), "").await;
+    client
+        .await_new(live_mark, ":alice!u@h PRIVMSG #room :findable\r\n")
+        .await;
     let mark = client.mark();
     client.send("SEARCH in=#room text=findable\r\n").await;
-    client.await_new(mark, "421 ").await;
+    client
+        .await_new(mark, ":bouncer 421 bot SEARCH :Unsupported command\r\n")
+        .await;
     let reply = client.since(mark);
     assert!(
         !reply.contains("findable") && !reply.contains("BATCH +"),

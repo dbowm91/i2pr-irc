@@ -50,6 +50,7 @@ Plans 050-053 are closed with evidence at `plans/closure/standalone/`. The daemo
 | 058 — Per-Network activity connect admission | active | runtime + qualification | plans/implementation/standalone/058-activity-connect-admission.md |
 | 059 — Generation-local control cancellation | active | runtime + qualification | plans/implementation/standalone/059-generation-control-cancellation.md |
 | 060 — Per-Network online activity closure | active | runtime + qualification | plans/implementation/standalone/060-activity-online-close.md |
+| 061 — Store worker wakeup and accepted-work drain | active | corrective | plans/implementation/standalone/061-store-worker-wakeup.md |
 
 Plan 056 qualifies contiguous legacy live-write receipts; Plan 057 scopes the per-identity activity-window model and store. Plan 058 admits new attempts according to the stored policy; Plan 060 adds generation-local scheduled closure. No M010 live product-path closure is claimed.
 
