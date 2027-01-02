@@ -1724,7 +1724,13 @@ impl<D: ByteStream> SessionReader<D> {
                     class: IntentClass::NonReplayable,
                 }));
             }
-            "NOTICE" | "NICK" | "TOPIC" | "MODE" => {
+            "INVITE" | "KICK" if !crate::valid_moderation_relay(message) => {
+                let nick = self.registered_nick.as_deref().unwrap_or("*");
+                self.handle.queue_normal(&format!(
+                    ":bouncer 461 {nick} {command} :Invalid parameters\r\n"
+                ))?;
+            }
+            "NOTICE" | "NICK" | "TOPIC" | "MODE" | "INVITE" | "KICK" => {
                 return Ok(Some(SessionIntent::Forward {
                     wire: message.encode().map_err(|_| RuntimeError::Protocol)?,
                     class: IntentClass::NonReplayable,

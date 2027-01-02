@@ -600,7 +600,17 @@ impl<D: ByteStream> DownstreamSession<D> {
                     ),
                 )?;
             }
-            "PRIVMSG" | "NOTICE" | "JOIN" | "PART" | "NICK" | "TOPIC" | "MODE" => {
+            "INVITE" | "KICK" if !crate::valid_moderation_relay(message) => {
+                queue_line(
+                    &self.normal_tx,
+                    &format!(
+                        ":bouncer 461 {} {command} :Invalid parameters\r\n",
+                        ctx.state.nick
+                    ),
+                )?;
+            }
+            "PRIVMSG" | "NOTICE" | "JOIN" | "PART" | "NICK" | "TOPIC" | "MODE" | "INVITE"
+            | "KICK" => {
                 ctx.upstream_normal
                     .try_send(OutboundIntent {
                         generation: ctx.generation,
@@ -888,6 +898,20 @@ mod tests {
         assert_eq!(query.class, IntentClass::GenerationQuery);
         assert!(!chat.survives_disconnect());
         assert_eq!(chat.wire, b"PRIVMSG #room :hello\r\n");
+        for frame in [
+            b"INVITE other #room\r\n".as_slice(),
+            b"KICK #room other :bye\r\n",
+        ] {
+            harness.send(frame).expect("sent");
+            let moderation = harness
+                .upstream_normal_rx
+                .try_recv()
+                .expect("moderation queued");
+            assert_eq!(moderation.class, IntentClass::NonReplayable);
+            assert_eq!(moderation.generation, ConnectionGeneration(7));
+            assert!(!moderation.survives_disconnect());
+            assert_eq!(moderation.wire, frame);
+        }
     }
 
     #[tokio::test]

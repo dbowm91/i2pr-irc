@@ -1094,6 +1094,24 @@ pub(crate) fn valid_client_nick(bytes: &[u8]) -> bool {
             .iter()
             .all(|b| b.is_ascii_alphanumeric() || special(*b) || *b == b'-')
 }
+// Only single-target moderation is relayed. Remote channel membership and privileges
+// remain the upstream server's decision, not inferred from the bouncer's cache.
+pub(crate) fn valid_moderation_relay(message: &i2pr_irc_wire::Message) -> bool {
+    let (nick, channel) = match message.params.as_slice() {
+        [nick, channel] if message.command.eq_ignore_ascii_case(b"INVITE") => (nick, channel),
+        [channel, nick] | [channel, nick, _] if message.command.eq_ignore_ascii_case(b"KICK") => {
+            (nick, channel)
+        }
+        _ => return false,
+    };
+    valid_client_nick(nick)
+        && std::str::from_utf8(channel).ok().is_some_and(|name| {
+            name.len() > 1
+                && name.starts_with(['#', '&', '+', '!'])
+                && state::valid_channel_token(name)
+                && !name.bytes().any(|b| b.is_ascii_control())
+        })
+}
 /// Queues one bounded control frame, refusing anything that is not a complete line.
 ///
 /// Corrective 019 gates this behind `#[cfg(test)]`: after the legacy supervisor was

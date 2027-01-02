@@ -461,6 +461,52 @@ async fn invite_notify_filters_third_party_invites_but_preserves_self_invites() 
         !ordinary.since(ordinary_mark).contains("INVITE other #room"),
         "a session without invite-notify never receives third-party invite events"
     );
+    // A local bound guest may relay single-target moderation, with the existing
+    // owner stripping forged tags and the remote server deciding authorization.
+    for (command, invalid) in [
+        ("INVITE", "INVITE other,third #room\r\n"),
+        ("KICK", "KICK #room,#other other\r\n"),
+    ] {
+        ordinary.send(invalid).await;
+        ordinary
+            .until(&format!("461 bot {command} :Invalid parameters"))
+            .await;
+    }
+    ordinary.send("@msgid=forged INVITE other #room\r\n").await;
+    let invite = tokio::time::timeout(
+        CEILING,
+        read_until(&mut runtime.upstreams[peer], b"INVITE other #room\r\n"),
+    )
+    .await
+    .expect("invite relayed");
+    assert!(!invite.contains("msgid=") && !invite.contains("other,third"));
+    ordinary.send("KICK #room other :test removal\r\n").await;
+    let kick = tokio::time::timeout(
+        CEILING,
+        read_until(
+            &mut runtime.upstreams[peer],
+            b"KICK #room other :test removal\r\n",
+        ),
+    )
+    .await
+    .expect("kick relayed");
+    assert!(!kick.contains("#room,#other"));
+    // An upstream statement is the only authority for the outcome. Drop the
+    // generation without an acknowledgement; no moderation is replayed.
+    runtime.drop_generation(peer).await;
+    let replacement = runtime.drive_registration(1, &["#room"]).await;
+    let mut fresh = register(&runtime, NetworkId(1), SessionId(3), "").await;
+    fresh.send("PRIVMSG #room :new generation\r\n").await;
+    let wire = tokio::time::timeout(
+        CEILING,
+        read_until(
+            &mut runtime.upstreams[replacement],
+            b"PRIVMSG #room :new generation\r\n",
+        ),
+    )
+    .await
+    .expect("replacement is live");
+    assert!(!wire.contains("INVITE") && !wire.contains("KICK"), "{wire}");
     runtime.stop().await;
 }
 
