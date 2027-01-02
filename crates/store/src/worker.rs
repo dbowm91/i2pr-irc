@@ -913,3 +913,74 @@ fn execute(connection: &mut Connection, request: Request) {
         }
     }
 }
+
+#[cfg(test)]
+mod ingress_tests {
+    use super::*;
+    use std::{
+        future::Future,
+        task::{Context, Poll, Waker},
+        time::{Duration, Instant},
+    };
+
+    #[tokio::test]
+    async fn the_ingress_queue_is_bounded_and_overload_is_typed() {
+        let store = Store::open(&StorePath::Memory).expect("store opens");
+        let handle = store.handle_clone();
+        assert_eq!(handle.queue_capacity(), STORE_QUEUE_CAPACITY);
+        let (first, accepted, flush) = {
+            // Hold the existing fixture stall lock across admission, not a timed
+            // race against the worker. It cannot execute the first request yet.
+            let _gate = handle.shared.stall.lock().expect("stall lock");
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut first = Box::pin(handle.health());
+            assert!(first.as_mut().poll(&mut cx).is_pending());
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while handle.queue_capacity() != STORE_QUEUE_CAPACITY {
+                assert!(
+                    Instant::now() < deadline,
+                    "worker did not dequeue first request"
+                );
+                std::thread::yield_now();
+            }
+            let mut accepted = Vec::with_capacity(STORE_QUEUE_CAPACITY - 1);
+            for _ in 0..STORE_QUEUE_CAPACITY - 1 {
+                let mut request = Box::pin(handle.health());
+                assert!(request.as_mut().poll(&mut cx).is_pending());
+                accepted.push(request);
+            }
+            // The final slot is a FIFO barrier behind all earlier health requests.
+            let mut flush = Box::pin(handle.flush());
+            assert!(flush.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(handle.queue_capacity(), 0);
+            let mut refused = Box::pin(handle.health());
+            match refused.as_mut().poll(&mut cx) {
+                Poll::Ready(Err(error)) => {
+                    assert_eq!(*error.kind(), StoreErrorKind::QueueOverloaded)
+                }
+                _ => panic!("a full queue must refuse without waiting"),
+            }
+            (first, accepted, flush)
+        };
+
+        flush.await.expect("flush drains every queued request");
+        // A barrier receipt proves each preceding reply is already ready; disable
+        // cooperative poll deferral solely for this readiness observation.
+        tokio::task::unconstrained(async {
+            let mut cx = Context::from_waker(Waker::noop());
+            for mut request in std::iter::once(first).chain(accepted) {
+                assert!(
+                    matches!(
+                        request.as_mut().poll(&mut cx),
+                        Poll::Ready(Ok(StoreHealth::Ready))
+                    ),
+                    "flush must follow every accepted reply"
+                );
+            }
+        })
+        .await;
+        assert_eq!(handle.queue_capacity(), STORE_QUEUE_CAPACITY);
+        assert_eq!(handle.health().await.expect("ready"), StoreHealth::Ready);
+        store.shutdown().expect("store shuts down");
+    }
+}

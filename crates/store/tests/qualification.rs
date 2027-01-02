@@ -9,8 +9,8 @@ use i2pr_irc_store::{
     BufferKind, EventDirection, HistoryAround, HistoryEventId, MAX_DISPLAY_NAME_BYTES,
     MAX_HISTORY_QUERY_EVENTS, MAX_SEARCH_BUFFERS, MAX_SEARCH_RESULTS, MAX_SEARCH_TERMS,
     MsgidLookup, NetworkId, NetworkRecord, NewHistoryEvent, RegistrationActionKind,
-    RegistrationActionPhase, RetentionRequest, SCHEMA_VERSION, STORE_QUEUE_CAPACITY, SearchFields,
-    SearchQuery, SearchTerm, Store, StoreErrorKind, StoreHandle, StoreHealth, StorePath,
+    RegistrationActionPhase, RetentionRequest, SCHEMA_VERSION, SearchFields, SearchQuery,
+    SearchTerm, Store, StoreErrorKind, StoreHandle, StoreHealth, StorePath,
     StoredRegistrationAction, StoredSecret, attached_channels, fallback_display_name,
     testing::{self, EXPECTED_TABLES},
 };
@@ -1062,55 +1062,6 @@ async fn secrets_never_appear_in_diagnostics() {
 }
 
 // ------------------------------------------------------- bounded ingress/queue
-
-#[tokio::test]
-async fn the_ingress_queue_is_bounded_and_overload_is_typed() {
-    let dir = testing::temp_dir("queue");
-    let path = dir.db("queue.sqlite3");
-    let store = store_at(&path);
-    let handle = store.handle_clone();
-    assert_eq!(
-        handle.queue_capacity(),
-        STORE_QUEUE_CAPACITY,
-        "the ceiling is explicit, not implicit"
-    );
-
-    // Fill the queue from many concurrent callers without awaiting each response.
-    // Some are answered, and the rest must be refused with the typed overload
-    // error rather than growing an unbounded backlog.
-    let mut refusals = 0usize;
-    let mut accepted = 0usize;
-    let mut tasks = Vec::new();
-    for _ in 0..(STORE_QUEUE_CAPACITY * 4) {
-        let handle = handle.clone();
-        tasks.push(tokio::spawn(async move {
-            match handle.health().await {
-                Ok(_) => Ok(()),
-                Err(error) => Err(*error.kind()),
-            }
-        }));
-    }
-    for task in tasks {
-        match task.await.expect("task joins") {
-            Ok(()) => accepted += 1,
-            Err(kind) => {
-                assert_eq!(kind, StoreErrorKind::QueueOverloaded);
-                refusals += 1;
-            }
-        }
-    }
-    assert!(
-        accepted > 0 && refusals > 0,
-        "expected both acceptance and typed refusal, got {accepted} accepted and {refusals} refused"
-    );
-    // A flush proves the queue is a real bounded buffer that still drains.
-    handle
-        .flush()
-        .await
-        .expect("flush drains every queued request");
-    assert_eq!(handle.health().await.expect("ready"), StoreHealth::Ready);
-    store.shutdown().expect("store shuts down");
-}
 
 #[tokio::test]
 async fn shutdown_answers_in_flight_work_and_joins_the_worker() {
