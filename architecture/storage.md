@@ -15,7 +15,7 @@ StoreHandle  -> bounded mpsc (256)  ->  store worker thread
                                      rusqlite::Connection  (file, WAL)
 ```
 
-The worker uses a blocking receive, so no SQLite call ever runs on a Tokio task. Callers cannot reach the connection: `StoreHandle` exposes typed operations, and the `Request` enum is closed, so neither SQL text nor a closure can be submitted from runtime or network input. rusqlite is built against bundled SQLCipher with vendored OpenSSL, which serves both ordinary plaintext SQLite and explicitly keyed encrypted databases.
+An idle worker waits on a condition variable and `try_send` wakes it immediately. No SQLite call ever runs on a Tokio task. Callers cannot reach the connection: `StoreHandle` exposes typed operations, and the `Request` enum is closed, so neither SQL text nor a closure can be submitted from runtime or network input. rusqlite is built against bundled SQLCipher with vendored OpenSSL, which serves both ordinary plaintext SQLite and explicitly keyed encrypted databases.
 
 ## Load and failure disposition
 
@@ -25,7 +25,7 @@ Every mutation reports an explicit [`CommitState`]. A caller that loses its resp
 
 `StoreHandle::flush()` is a FIFO barrier — answering it proves every earlier request has been answered — which makes bounded-load tests deterministic without sleeping.
 
-Shutdown sets a closing flag, wakes the worker through a dedicated capacity-1 channel (so a stop can never wait on a full request queue), drains work already accepted, and joins the thread. The wakeup is necessary because the request channel stays connected while other `StoreHandle` clones exist.
+Queue admission and shutdown share a short predicate lock, never held during SQLite work. Shutdown closes admission, wakes the worker regardless of queue capacity, drains every accepted request in FIFO order, and joins the thread even if other `StoreHandle` clones exist.
 
 ## Schema version 8
 
